@@ -1,0 +1,63 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '0'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@12.6.0
+      - name: 前端类型检查、测试和构建
+        working-directory: frontend
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+          pnpm test --run
+          pnpm build
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - name: Go 竞态检测
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 ./...
+      - name: 构建 Windows x64 生产程序
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+          wails build -platform windows/amd64 -trimpath -webview2 error
+          $info = go version -m build/bin/sidexis.exe
+          if (-not ($info -match 'CGO_ENABLED=0') -or -not ($info -match 'GOARCH=amd64')) {
+            throw '生产程序的构建参数不符'
+          }
+      - name: 打包并验证便携 ZIP
+        run: |
+          $exe = 'build/bin/sidexis.exe'
+          $zip = Join-Path $env:RUNNER_TEMP 'Sidexis-windows-amd64.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'unpacked'
+          Compress-Archive -LiteralPath $exe -DestinationPath $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash "$dir/sidexis.exe").Hash) {
+            throw '解压后的文件校验失败'
+          }

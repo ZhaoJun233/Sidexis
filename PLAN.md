@@ -34,7 +34,7 @@ try {
 } finally {
   $env:CGO_ENABLED = '0'
 }
-wails build
+wails build -platform windows/amd64 -trimpath -webview2 error
 ```
 
 如果遇到 `frontend/dist` 没有可嵌入文件的错误，请先确认 `pnpm build` 已生成 `frontend/dist/index.html`。前端脚本见 [package.json](frontend/package.json)，Wails 的安装、构建和开发服务命令见 [wails.json](wails.json)。
@@ -48,9 +48,10 @@ wails build
 ```
 
 1. 确认侧边栏和托盘图标出现。观察模拟会话的上下文占用至少变化两次。
-2. 用托盘菜单折叠、恢复窗口，确认展开后的尺寸和贴边位置符合预期。试用默认热键 `Alt+Shift+S`。
+2. 拖动主窗口的把手和空白区。按 `Alt+Shift+S` 折叠，拖动胶囊并确认松手后仍折叠。单击展开，切换宽查询，退出后重启。检查相对位置和屏幕边界，重新选择贴边方向后应恢复贴边。
 3. 切换会话，检查日志、子任务和宽查询视图。使用合成路径检查隐私模式，避免把真实日志带入截图或测试夹具。
-4. 关闭窗口，确认托盘仍可恢复应用。从托盘退出后，确认窗口消失且进程结束。
+4. 触发会话提醒，核对 Win32 通知的主题、背景、点击定位和勿扰行为。检查通知期间没有启动 PowerShell 子进程。
+5. 关闭窗口，确认托盘仍可恢复应用。从托盘退出后，确认窗口消失且进程结束。
 
 ## 修改和提交前复核
 
@@ -62,3 +63,12 @@ wails build
 | Windows 集成 | 验证热键、托盘退出、通知定位和监听资源释放。 |
 
 用 `git status --short`、`git diff --cached --stat` 和 `git diff --cached --check` 核对候选文件。逐项检查差异、作者信息和待推送历史，排除个人目录、访问凭据、真实日志、配置备份和内部记录。保留构建所需图标和清单，生成的绑定、前端资源、可执行文件及分发包留在本地。
+
+## 发布 Windows x64 便携版
+
+[Windows CI](.github/workflows/windows.yml)在推送到 `main` 和提交 PR 时运行上述自动化检查，构建并试解压便携包。工作流只有仓库内容读取权限，不创建发布。
+
+1. 核对 `wails.json` 与 `frontend/package.json` 的版本，检查远端标签和发布记录。确认 `main` 的目标提交通过 CI。
+2. 从该提交全新检出并构建。构建前后用 `git rev-parse HEAD` 和 `git status --short` 核对提交及工作树。用 `go version -m` 核对架构和 `CGO_ENABLED=0`。检查签名和本机路径，ZIP 只收录 `sidexis.exe`。
+3. 生成 `SHA256SUMS.txt`。解压比对文件并在隔离环境中无参数启动，核对窗口和托盘退出。模拟回放仅用于独立验收。
+4. 在通过检查的提交上打标签。发布 ZIP、校验文件和中文说明后，核对远端标签、最新发布和 README 链接，重新下载并验证哈希。

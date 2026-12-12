@@ -23,6 +23,12 @@
 3. [Hub](internal/hub/hub.go)用单个 goroutine 维护会话状态。事件、会话切换、配置变化与快照读取通过 channel 传入。前端通过 `GetSnapshot` 获取快照，并[订阅 `sidexis:state`](frontend/src/hooks/useSidexisState.ts) 更新界面。
 4. [Windows 托盘和热键](internal/win32/tray_hotkey_windows.go)共用隐藏消息窗口。关闭主窗口后仍可通过托盘或热键恢复。托盘退出会触发应用关闭，取消后台任务并释放资源。
 
+## 窗口与胶囊
+
+[拖动手势](frontend/src/hooks/useWindowDrag.ts)在鼠标移动达到 4 像素时启动。主窗口将拖动交给 Wails，排除交互控件、文本选择区和滚动条。胶囊由 [Win32](internal/win32/monitor_windows.go) 移动，拖动后抑制本次点击，单击仍可展开。
+
+松开鼠标后，[应用层](app.go)在 `placement` 中记录显示器工作区中心和窗口在可移动范围内的横纵比例。主窗口、宽查询和胶囊共用这组位置。切换形态或重启时，应用按工作区和 DPI 重算窗口矩形，限制在可见范围内。设置贴边方向或垂直偏移会清除 `placement`，恢复贴边布局。
+
 ## 统计口径
 
 - **上下文**。占用比例取决于当前上下文用量与模型窗口。默认提醒和红线分别为 65% 和 80%。[模型表](internal/domain/models.go)无法匹配且没有其他窗口信息时，默认窗口为 200,000 Token。可在设置中修正窗口和价格。
@@ -35,4 +41,6 @@ Sidexis 没有自建会话数据库。原始日志由各工具维护，偏好和
 
 额度凭据可引用环境变量，也可通过 Windows DPAPI 加密后保存。凭据保护不覆盖端点、路径和会话别名等普通配置字段。携带凭据访问非回环地址时需要 HTTPS。启用外部查询前请确认服务归属和凭据权限。
 
-[隐私模式](internal/domain/redact.go)按规则处理展示内容，保留本地原始记录。通知可通过 `sidexis://session/<id>` 定位会话。屏幕共享时建议开启隐私模式和免打扰，先检查会话名称、日志摘要及通知预览。
+[通知模块](internal/notify/notifier.go)先检查勿扰状态，按隐私设置处理标题和正文，再将内容和会话链接转义成 XML。[Win32 通知窗](internal/win32/notice_windows.go)在托盘消息线程内解析并绘制提示，跟随主题和背景，不启动 PowerShell。点击正文时，程序用会话 ID 定位会话。投递失败时尝试托盘气泡。应用启动时还会注册当前用户的 `sidexis://session/<id>` 协议入口。
+
+[隐私模式](internal/domain/redact.go)按规则遮盖可识别的路径和密钥，原始日志保持不变。会话名和自由文本仍可能含有敏感信息。屏幕共享前建议开启隐私脱敏和勿扰静音，先检查日志摘要及通知预览。
