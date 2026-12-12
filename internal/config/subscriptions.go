@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,13 +20,59 @@ import (
 // 仅保存账号偏好。导出内容和计算后的池只在当前进程内使用。
 type SubscriptionRecord struct {
 	domain.SubscriptionAccount
-	Pools []domain.QuotaItemView `json:"-"`
+	Fingerprint string                 `json:"fingerprint,omitempty"`
+	CurrentPlan string                 `json:"-"`
+	Pools       []domain.QuotaItemView `json:"-"`
 }
 
 type SubscriptionChange struct {
 	ID       string `json:"id,omitempty"`
 	Remove   bool   `json:"remove,omitempty"`
 	Document string `json:"document,omitempty"`
+	login    *LoginResult
+}
+
+// 登录结果只能由本地授权流程创建，前端不能通过配置补丁伪造。
+type LoginResult struct {
+	Provider, Subject, Plan string
+	Pools                   []LoginPool
+}
+
+type LoginPool = poolExport
+
+func (r LoginResult) Change(id string) *SubscriptionChange {
+	return &SubscriptionChange{ID: id, login: &r}
+}
+
+func (r LoginResult) fingerprint(id string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(id+"\x00"+r.Provider+"\x00"+r.Subject)))
+}
+
+func (c *Config) loginRecord(r LoginResult, target string) (SubscriptionRecord, error) {
+	if !validProvider(r.Provider) || r.Subject == "" || len(r.Pools) > 64 || (r.Plan != "" && !validLabel(r.Plan)) {
+		return SubscriptionRecord{}, errors.New("无法确认订阅账号或套餐")
+	}
+	for _, old := range c.Subscriptions {
+		if old.Provider == r.Provider && old.Fingerprint == r.fingerprint(old.ID) {
+			if target != "" && target != old.ID {
+				break
+			}
+			old.Pools = nil
+			return old, nil
+		}
+	}
+	if target != "" {
+		return SubscriptionRecord{}, errors.New("登录账号与待刷新账号不一致")
+	}
+	for {
+		var id [16]byte
+		rand.Read(id[:])
+		key := hex.EncodeToString(id[:])
+		alias := "账号 · " + key[:6]
+		if !slices.ContainsFunc(c.Subscriptions, func(a SubscriptionRecord) bool { return a.ID == key || strings.EqualFold(a.Account, alias) }) {
+			return SubscriptionRecord{SubscriptionAccount: domain.SubscriptionAccount{ID: key, Provider: r.Provider, Account: alias}, Fingerprint: r.fingerprint(key)}, nil
+		}
+	}
 }
 
 type poolExport struct {
@@ -67,6 +114,10 @@ func (c *Config) normalizeSubscriptions() {
 		seen[r.ID] = true
 		return false
 	})
+	for i := range c.Subscriptions {
+		c.Subscriptions[i].Plan = ""
+		c.Subscriptions[i].Linked = false
+	}
 }
 
 func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) error {
@@ -81,6 +132,21 @@ func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) er
 	if c.PrivacyMode {
 		return errors.New("请退出隐私模式再导入")
 	}
+	if r := change.login; r != nil {
+		sub, err := c.loginRecord(*r, change.ID)
+		if err != nil {
+			return err
+		}
+		sub.CurrentPlan = r.Plan
+		if err = sub.fillPools(subscriptionExport{Pools: r.Pools, ObservedAt: now}, "官方登录"); err != nil {
+			return err
+		}
+		if len(sub.Pools) == 0 {
+			sub.Pools = []domain.QuotaItemView{{ID: "subscription:" + sub.ID, ProviderKind: "subscription", Provider: sub.Provider, Account: sub.Account, AccountID: sub.ID, Scope: QuotaScopeGlobal, Source: "官方登录", Name: "额度未提供", Status: "unknown", UpdatedAtMs: now.UnixMilli()}}
+		}
+		c.putSubscription(sub)
+		return nil
+	}
 	var doc subscriptionExport
 	decoder := json.NewDecoder(strings.NewReader(change.Document))
 	decoder.DisallowUnknownFields()
@@ -93,7 +159,7 @@ func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) er
 	sub := SubscriptionRecord{SubscriptionAccount: domain.SubscriptionAccount{ID: change.ID, Provider: doc.Provider, Account: doc.Account}}
 	if index >= 0 {
 		old := c.Subscriptions[index]
-		if old.SubscriptionAccount != sub.SubscriptionAccount {
+		if old.Fingerprint != "" || old.SubscriptionAccount != sub.SubscriptionAccount {
 			return errors.New("平台或账号不匹配，请单独导入")
 		}
 		if len(old.Pools) > 0 && old.Pools[0].UpdatedAtMs >= doc.ObservedAt.UnixMilli() {
@@ -109,6 +175,23 @@ func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) er
 		rand.Read(id[:])
 		sub.ID = hex.EncodeToString(id[:])
 	}
+	if err := sub.fillPools(doc, "用户导入"); err != nil {
+		return err
+	}
+	c.putSubscription(sub)
+	return nil
+}
+
+func (c *Config) putSubscription(sub SubscriptionRecord) {
+	index := slices.IndexFunc(c.Subscriptions, func(r SubscriptionRecord) bool { return r.ID == sub.ID })
+	if index >= 0 {
+		c.Subscriptions[index] = sub
+	} else {
+		c.Subscriptions = append(c.Subscriptions, sub)
+	}
+}
+
+func (sub *SubscriptionRecord) fillPools(doc subscriptionExport, source string) error {
 	seen := map[string]bool{}
 	for i, p := range doc.Pools {
 		key := strings.ToLower(p.Pool)
@@ -116,7 +199,7 @@ func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) er
 			return errors.New("额度池名称重复或模型名称无效")
 		}
 		seen[key] = true
-		q := domain.QuotaItemView{ID: fmt.Sprintf("subscription:%s:%d", sub.ID, i), ProviderKind: "subscription", Provider: sub.Provider, Account: sub.Account, AccountID: sub.ID, Scope: QuotaScopeGlobal, Source: "用户导入", Name: p.Pool, Models: strings.Join(p.Models, "、"), Shared: p.Shared || len(p.Models) > 1, Unit: p.Unit, Status: "unknown", UpdatedAtMs: doc.ObservedAt.UnixMilli(), ExpiresAtMs: doc.ObservedAt.Add(15 * time.Minute).UnixMilli()}
+		q := domain.QuotaItemView{ID: fmt.Sprintf("subscription:%s:%d", sub.ID, i), ProviderKind: "subscription", Provider: sub.Provider, Account: sub.Account, AccountID: sub.ID, Scope: QuotaScopeGlobal, Source: source, Name: p.Pool, Models: strings.Join(p.Models, "、"), Shared: p.Shared || len(p.Models) > 1, Unit: p.Unit, Status: "unknown", UpdatedAtMs: doc.ObservedAt.UnixMilli(), ExpiresAtMs: doc.ObservedAt.Add(15 * time.Minute).UnixMilli()}
 		if p.ResetAt != nil {
 			if p.ResetAt.UnixMilli() <= 0 {
 				return errors.New("重置时间无效")
@@ -152,11 +235,6 @@ func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) er
 			}
 		}
 		sub.Pools = append(sub.Pools, q)
-	}
-	if index >= 0 {
-		c.Subscriptions[index] = sub
-	} else {
-		c.Subscriptions = append(c.Subscriptions, sub)
 	}
 	return nil
 }

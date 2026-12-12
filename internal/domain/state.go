@@ -240,6 +240,8 @@ type SubscriptionAccount struct {
 	ID       string `json:"id"`
 	Provider string `json:"provider"`
 	Account  string `json:"account"`
+	Linked   bool   `json:"linked,omitempty"`
+	Plan     string `json:"plan,omitempty"`
 }
 
 // QuotaItemView 描述展示在额度条中的单条订阅额度或本地预算状态

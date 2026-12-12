@@ -139,7 +139,7 @@ export interface QuotaRulePatch {
 }
 
 export interface ConfigSummary {
-  subscriptions?: { id: string; provider: string; account: string }[];
+  subscriptions?: { id: string; provider: string; account: string; linked?: boolean; plan?: string }[];
   agents: AgentSourceConfig[];
   hiddenSessions?: HiddenSessionView[];
   warnThreshold: number;

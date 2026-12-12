@@ -146,6 +146,7 @@ func RedactConfig(cfg ConfigSummary) ConfigSummary {
 	cfg.Subscriptions = append([]SubscriptionAccount(nil), cfg.Subscriptions...)
 	for i, sub := range cfg.Subscriptions {
 		cfg.Subscriptions[i].Account = "账号 · " + shortAccount(sub.ID)
+		cfg.Subscriptions[i].Plan = ""
 	}
 	cfg.QuotaRules = append([]QuotaRuleSummary{}, cfg.QuotaRules...)
 	for index := range cfg.QuotaRules {

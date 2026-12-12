@@ -28,6 +28,9 @@ interface WailsAppBridge {
   DismissSubagentError?: (sessionID: string, subagentID: string) => Promise<void>;
   SetSessionWindowOverride?: (sessionID: string, tokens: number) => Promise<void>;
   UpdateConfig?: (patch: ConfigPatch) => Promise<unknown>;
+  SubscriptionLogins?: () => Promise<string[]>;
+  LoginSubscription?: (provider: string, id: string) => Promise<void>;
+  CancelSubscriptionLogin?: () => Promise<void>;
   OpenPathInExplorer?: (sessionId: string, target: 'log' | 'project') => Promise<void>;
   HideToTray?: () => Promise<void>;
   ScanLocalAgents?: () => Promise<DiscoveredAgentView[]>;

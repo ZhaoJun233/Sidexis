@@ -103,6 +103,9 @@ func (d *wailsWindowDriver) Quit() {
 // App 负责向前端暴露 Wails 绑定方法、编排 5 段式后台流水线并统一管理优雅退出
 type App struct {
 	configMu         sync.Mutex
+	loginCancel      context.CancelFunc
+	loginFn          subscriptionLogin
+	closing          bool
 	pillDragMu       sync.Mutex
 	rebind           func(string) error
 	setAutoStart     func(bool, string) error
@@ -339,6 +342,7 @@ func (a *App) startup(ctx context.Context) {
 func (a *App) shutdown(_ context.Context) {
 	a.shutdownOnce.Do(func() {
 		a.mu.Lock()
+		a.closing = true
 		cancel := a.runCancel
 		agents := a.runningAgents
 		a.runningAgents = nil
@@ -1080,6 +1084,9 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 	a.mu.Lock()
 	a.cfg = next.Clone()
 	resetWide := false
+	if a.loginCancel != nil && (next.PrivacyMode || patch.SubscriptionChange != nil && patch.SubscriptionChange.Remove) {
+		a.loginCancel()
+	}
 	if next.Collapsed && a.wideMode {
 		a.wideMode = false
 		resetWide = true

@@ -43,18 +43,33 @@ Sidexis 没有自建会话数据库。原始日志由各工具维护，偏好和
 
 ## 订阅账号与额度池
 
-从设置顶部逐个添加订阅，使用不同的本地别名区分同平台账号。可按自己有权查看的用量面板录入，或选择一个符合下方格式的 JSON。刷新按钮只更新所选账号，用较新的快照整体替换该账号的池。移除立即清除账号及快照。配置只保存平台、别名与本地随机 ID，重启后需重新导入数值。隐私模式隐藏别名、模型和池名并禁止导入。请避免在别名里填写个人信息。
+从设置顶部逐个添加订阅。所有平台都可手动或 JSON 导入。登录按钮由后端按构建能力提供。刷新只更新对应账号，重启后需重新采集。配置保存平台、别名、本地随机 ID 和登录记录的加盐 SHA-256 匹配摘要，摘要仍需保密。套餐和额度只在内存中保存。隐私模式隐藏别名、套餐、模型和池名，禁止导入并取消等待。移除清除本地记录，不撤销服务端授权。请避免在别名里填写个人信息。
+
+以下核对范围是第三方应用可公开接入且能在隔离授权下确认订阅的接口。未找到合适接口只表示本次未确认，身份登录本身不能证明购买了套餐或还有额度。
 
 | 平台 | 采集依据与边界 |
 | --- | --- |
-| Google Antigravity（反重力，默认选项） | 以 [Models & Quota](https://antigravity.google/docs/cli/commands/usage/) 面板为准。同一模型组共用一行，按窗口区分。CLI 1.5.22 起用户可自行用 `agy usage --json` 查看数据，Gemini API Key 模式不支持。Sidexis 不执行该命令，也不直接解析 CLI 原始输出。 |
-| OpenAI / Codex | [官方说明](https://developers.openai.com/codex/app-server/)区分多个额度池和窗口。按用户可见的各池逐个填写，若已用比例明确，可用 100 减已用百分比。 |
-| Claude | [Claude Code 状态栏](https://code.claude.com/docs/en/statusline)的 5 小时与 7 日窗口分别记录。网关的消费上限单独处理。 |
-| Gemini CLI | 依照[自身用量信息](https://geminicli.com/docs/reference/commands/)填写，与反重力保持独立。 |
-| GitHub Copilot、Cursor、Kimi、Qwen、Windsurf、Z.ai、MiniMax、Kilo Code、OpenCode、其他 | 统一录入或选择转换后的 JSON。按各自账号实际显示的单位和池填写。未验证自动查询或原生文件兼容性。 |
+| Google Antigravity（反重力） | [条款](https://antigravity.google/terms/)限制直接使用官方凭据。[agy usage --json](https://antigravity.google/docs/cli/commands/usage/)可按已有登录查看额度，未确认独立登录和账号绑定接口。 |
+| OpenAI / Codex | 登录导入。[App Server](https://developers.openai.com/codex/app-server/) 提供 ChatGPT 账号、套餐、多个额度池、窗口和可用积分。 |
+| Claude | [官方条款](https://code.claude.com/docs/en/legal-and-compliance)明确限制第三方提供 Claude.ai 登录。可参照[状态栏](https://code.claude.com/docs/en/statusline)手动填写。 |
+| Gemini CLI | [CLI 认证](https://geminicli.com/docs/get-started/authentication/)与 [Google 身份登录](https://developers.google.com/identity/openid-connect/openid-connect)不同，后者需要自有客户端，未确认可读 CLI 套餐与额度。 |
+| GitHub Copilot | [设备流](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)需要自有 OAuth 应用。[组织席位管理](https://docs.github.com/en/rest/copilot/copilot-user-management)需要组织权限，未确认个人剩余额度接口。 |
+| Cursor | [Analytics API](https://cursor.com/docs/account/teams/analytics-api)使用企业管理密钥。 |
+| Kimi | [kimi login](https://moonshotai.github.io/kimi-cli/en/reference/kimi-command.html)配置本机 CLI，未确认独立账号及额度查询契约。 |
+| Qwen | [Qwen OAuth](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/)供 CLI 交互使用，未确认第三方只读套餐接口。 |
+| Windsurf | [企业 API](https://docs.windsurf.com/windsurf/accounts/api-reference/api-introduction.md)需要服务密钥。 |
+| Z.ai | [Coding Plan](https://docs.z.ai/devpack/quick-start.md)通过专用密钥接入，未确认浏览器授权接口。 |
+| MiniMax | [M Plan](https://platform.minimax.io/docs/api-reference/api-overview)使用专属 API Key。 |
+| Kilo Code | [OAuth 2.1](https://kilo.ai/docs/gateway/oauth) 可读账号、组织和积分，未提供套餐。已实现，缺自有 HTTPS 客户端声明，默认关闭。 |
+| OpenCode | [Console](https://opencode.ai/docs/zen/)提供工具登录和 API Key，未确认第三方只读账号余额授权。 |
+| 其他 | 无统一服务商和授权协议。 |
 | New API、OpenRouter、自定义 GET | 独立第三方余额规则。New API 模板按默认每美元 500000 单位换算，其他倍率需自行配置。OpenRouter 新规则使用[官方 Key 查询](https://openrouter.ai/docs/api/reference/limits)。请求统计与预算仍各自独立。 |
 
-订阅全部采用用户确认的快照，不验证签名、不登录、不自动读凭据或调用 Agent。会话日志没有可靠的渠道和账号信息，只凭 Agent 或模型无法绑定订阅，因此不参与订阅展示和提醒。订阅快照不发送告警。外部规则变更时，Hub 丢弃旧配置的晚到结果。
+Codex 使用独立临时目录、环境变量白名单和 [ephemeral 存储](https://developers.openai.com/codex/config-reference/)，只启动新的 stdio 账户服务，不连接现有 Agent。核对版本为 0.177.3。`initialize` 和 `initialized` 后发起 `account/login/start`，用系统浏览器打开官方地址，匹配 `account/login/completed` 的登录 ID，取消时调用 `account/login/cancel`。`account/read` 返回的邮箱和工作区名称共同参与匹配，不保存原文。缺邮箱拒绝导入，工作区改名可能生成新记录，同邮箱同名工作区无法区分。`account/rateLimits/read` 优先使用多池，缺失时回退单池。窗口按 100 减已用比例显示，不推断请求权限。未返回的值显示未知。关闭输入管道后服务自行退出。不会读取用户已有凭据。
+
+Kilo 需要项目方在自有 HTTPS 地址托管客户端元数据。`client_id` 与文件 URL 一致，`client_name` 为 Sidexis，`redirect_uris` 仅含 `http://127.0.0.1:48737/kilo/callback`，`grant_types` 仅含 `authorization_code`，`response_types` 仅含 `code`，`token_endpoint_auth_method` 为 `none`。构建时通过 Go 链接选项 `-X github.com/ZhaoJun233/sidexis/internal/ingestion/subscription.kiloClientID=自有文档URL` 指定。只请求 `kilo-gateway:profile.read`，使用 PKCE S256、随机 state 和签发方检查，令牌只发往官方 profile 接口。以账号和组织 ID 区分记录。无推理权限、无令牌持久化。取消或 5 分钟超时后不再接受回调。
+
+实现参考了 [CodexBar 的 CLI RPC](https://github.com/steipete/CodexBar/blob/main/docs/codex.md) 和[反重力限制](https://github.com/steipete/CodexBar/blob/main/docs/antigravity.md)。[CC Switch](https://github.com/farion1231/cc-switch/blob/main/docs/guides/codex-official-auth-preservation-guide-zh.md) 管理本机登录缓存及路由，Sidexis 不接管这些配置。会话日志不参与订阅展示和提醒。外部规则变更时，Hub 丢弃旧配置的晚到结果。
 
 单账号 UTF-8 JSON 文件上限 64 KiB，最多 64 个池。以下是合成示例，使用时按实际数据填写时间。`observedAt` 和可选的 `resetAt` 使用带时区的 RFC 3339。采集后 15 分钟或到达重置时间即过期，这个时限是本地展示策略。未提供剩余量时填写 `null`，确实用尽时填写 `0`。`unit` 支持 `percent`、`requests`、`tokens`、`credits`、`usd`，非百分比可选填总量 `limit`。多个模型同池会自动标注共享。
 

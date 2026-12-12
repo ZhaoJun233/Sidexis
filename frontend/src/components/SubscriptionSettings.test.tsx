@@ -4,6 +4,28 @@ import { EMPTY_SNAPSHOT } from '../types/sidexis';
 import { SubscriptionSettings } from './SubscriptionSettings';
 import { QuotaStrip } from './QuotaStrip';
 
+it('仅展示可用登录，绑定刷新目标并允许取消', async () => {
+  const provider = 'OpenAI / Codex';
+  const subscriptions = [{provider, id:'a', account:'家庭', linked:true, plan:'plus'}];
+  const login = vi.fn().mockResolvedValueOnce(undefined).mockImplementation(() => new Promise(() => {}));
+  const cancel = vi.fn().mockResolvedValue(undefined);
+  const original = window.go;
+  window.go = {main:{App:{SubscriptionLogins:async () => [provider], LoginSubscription:login, CancelSubscriptionLogin:cancel}}};
+  try {
+    const view = render(<SubscriptionSettings config={{...EMPTY_SNAPSHOT.config,subscriptions}} update={vi.fn()}/>);
+    const button = await screen.findByText(`${provider} 登录导入`);
+    await act(async () => {fireEvent.click(button);});
+    expect(login).toHaveBeenCalledWith(provider, '');
+    expect(screen.queryByText('Claude 登录导入')).toBeNull();
+    fireEvent.click(screen.getByLabelText('刷新订阅 家庭'));
+    expect(login).toHaveBeenLastCalledWith(provider, 'a');
+    fireEvent.click(screen.getByText('取消登录'));
+    expect(cancel).toHaveBeenCalledOnce();
+    view.rerender(<SubscriptionSettings config={{...EMPTY_SNAPSHOT.config,subscriptions,privacyMode:true}} update={vi.fn()}/>);
+    expect(screen.queryByText(/plus|登录导入/)).toBeNull();
+  } finally { window.go = original; }
+});
+
 it('反重力账号单独刷新和移除', async () => {
   const update = vi.fn().mockResolvedValue(null);
   const subscriptions = ['工作','家庭'].map(account => ({id:account, provider:'Antigravity', account}));

@@ -915,7 +915,10 @@ func (c Config) ToSummary() domain.ConfigSummary {
 	}
 	accounts := make([]domain.SubscriptionAccount, 0, len(c.Subscriptions))
 	for _, sub := range c.Subscriptions {
-		accounts = append(accounts, sub.SubscriptionAccount)
+		account := sub.SubscriptionAccount
+		account.Linked = sub.Fingerprint != ""
+		account.Plan = sub.CurrentPlan
+		accounts = append(accounts, account)
 	}
 	return domain.ConfigSummary{
 		Subscriptions:        accounts,

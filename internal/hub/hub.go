@@ -1877,7 +1877,11 @@ func (h *Hub) buildQuotaList(now time.Time) []domain.QuotaItemView {
 	merged := make([]domain.QuotaItemView, 0, len(h.nativeQuotas)+len(h.externalQuotas))
 	for _, sub := range h.cfg.Subscriptions {
 		if len(sub.Pools) == 0 {
-			merged = append(merged, domain.QuotaItemView{ID: "subscription:" + sub.ID, ProviderKind: "subscription", AccountID: sub.ID, Account: sub.Account, Provider: sub.Provider, Name: "待刷新", Source: "用户导入", Status: "unknown"})
+			source := "用户导入"
+			if sub.Fingerprint != "" {
+				source = "官方登录"
+			}
+			merged = append(merged, domain.QuotaItemView{ID: "subscription:" + sub.ID, ProviderKind: "subscription", AccountID: sub.ID, Account: sub.Account, Provider: sub.Provider, Name: "待刷新", Source: source, Status: "unknown"})
 		}
 		merged = append(merged, sub.Pools...)
 	}
