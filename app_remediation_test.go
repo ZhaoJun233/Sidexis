@@ -75,10 +75,24 @@ func TestBridgeSummaryPrivacy(t *testing.T) {
 		t.Fatal(string(raw), err)
 	}
 }
+func TestNoticeFollowsPageAppearance(t *testing.T) {
+	app := NewApp(false, "")
+	cfg := config.DefaultConfig()
+	for _, theme := range []string{config.ThemeDark, config.ThemeLight} {
+		for _, mode := range []string{config.BackdropSolid, config.BackdropAcrylic, config.BackdropGlass} {
+			cfg = cfg.ApplyPatch(config.Patch{Theme: &theme, BackdropMode: &mode})
+			got := app.buildTrayState(cfg).NoticeStyle
+			if got.Light != (theme == config.ThemeLight) || got.Backdrop != mode {
+				t.Fatal(theme, mode, got)
+			}
+		}
+	}
+}
+
 func TestDragPersistence(t *testing.T) {
 	state := dragState{}
 	now := time.Now()
-	if state.sample(now, 5, 6, true) || state.sample(now.Add(time.Millisecond), 5, 7, false) || !state.sample(now.Add(time.Second), 5, 7, false) || state.sample(now.Add(2*time.Second), 5, 7, false) {
+	if state.sample(now, 5, 6, true) || !state.sample(now.Add(time.Millisecond), 5, 7, false) || state.sample(now.Add(time.Second), 5, 7, false) || state.sample(now.Add(2*time.Second), 5, 7, false) {
 		t.Fatal("防抖异常")
 	}
 	app := NewApp(false, "")
@@ -87,8 +101,16 @@ func TestDragPersistence(t *testing.T) {
 	app.cfgPath = filepath.Join(t.TempDir(), "config.json")
 	area := win32.WorkArea{Left: -2000, Top: -400, Right: 0, Bottom: 1100}
 	base := win32.CalcDockRect(area, 144, true, "right", 0)
-	app.persistDrag(area, 144, base.ScreenY+60)
+	app.persistDrag(area, 144, win32.WorkArea{Left: -960, Top: base.ScreenY + 60, Right: -900, Bottom: base.ScreenY + 285})
 	cfg, _, err := config.Load(app.cfgPath)
+	if cfg.Placement == nil {
+		t.Fatal("未记录自由位置")
+	}
+	restored := base
+	restored.Restore(area, cfg.Placement.X, cfg.Placement.Y)
+	if restored.ScreenX != -960 || restored.ScreenY != base.ScreenY+60 {
+		t.Fatal(restored)
+	}
 	if err != nil || cfg.VerticalOffset != 40 || win32.CalcDockRect(area, 144, true, "right", cfg.VerticalOffset).ScreenY != base.ScreenY+60 {
 		t.Fatal(cfg.VerticalOffset, err)
 	}

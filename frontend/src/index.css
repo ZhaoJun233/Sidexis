@@ -61,7 +61,10 @@ html, body, #root {
 ::-webkit-scrollbar-thumb { background: #91a1bc50; border-radius: 8px; }
 ::-webkit-scrollbar-thumb:hover { background: #a8bde690; }
 
-.wails-drag { --wails-draggable: drag; }
+.sx-shell > :is(.sx-topbar, main), button.sx-pill { cursor: grab; user-select: none; }
+.sx-shell > :is(.sx-topbar, main):active, button.sx-pill:active { cursor: grabbing; }
+.sx-brand:hover svg, .sx-pill:hover > div:first-child { color: var(--color-sky-300); }
+.sx-brand:active, .sx-pill:active { background-color: #38bdf81c; }
 .wails-no-drag { --wails-draggable: no-drag; }
 
 .sx-shell {

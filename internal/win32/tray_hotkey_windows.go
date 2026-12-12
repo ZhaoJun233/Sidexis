@@ -26,6 +26,7 @@ const (
 	wmRebindKey   = wmApp + 2
 	wmShowBalloon = wmApp + 3
 	wmUpdateTip   = wmApp + 4
+	wmNotice      = wmApp + 5
 
 	wmLButtonUp     = 0x0202
 	wmLButtonDblClk = 0x0203
@@ -178,6 +179,7 @@ type iconInfo struct {
 
 // TrayState 保存系统托盘右键菜单勾选状态与悬停提示
 type TrayState struct {
+	NoticeStyle NoticeStyle
 	Collapsed   bool
 	AlwaysOnTop bool
 	DND         bool
@@ -192,6 +194,7 @@ type TrayCallbacks struct {
 	OnToggleDND         func()
 	OnToggleAutoStart   func()
 	OnShow              func()
+	OnNotice            func(string)
 	OnQuit              func()
 	OnHotkeyTriggered   func()
 }
@@ -223,6 +226,8 @@ type TrayHost struct {
 	closed           bool
 	pendingRebind    *rebindRequest
 	pendingBalloon   *balloonRequest
+	notices          chan noticeRequest
+	popup            *noticeWindow
 
 	readyCh chan error
 	doneCh  chan struct{}
@@ -356,6 +361,7 @@ func StartTrayHost(ctx context.Context, initialState TrayState, initialHotkey st
 		hotkeyMods: initMods,
 		hotkeyVK:   initVK,
 		readyCh:    make(chan error, 1),
+		notices:    make(chan noticeRequest, 8),
 		doneCh:     make(chan struct{}),
 	}
 
@@ -505,6 +511,7 @@ func (t *TrayHost) runMessageLoop(ctx context.Context) {
 	trayHostsMu.Unlock()
 
 	defer func() {
+		t.dismissNotice()
 		t.removeTrayIcon(hwnd)
 		if t.hotkeyRegistered {
 			procUnregisterHotKey.Call(uintptr(hwnd), globalKeyID)
@@ -583,6 +590,13 @@ func trayWndProc(hwnd windows.Handle, msg uint32, wparam, lparam uintptr) uintpt
 		}
 
 		switch msg {
+		case wmNotice:
+			select {
+			case req := <-host.notices:
+				req.reply <- host.showNotice(req)
+			default:
+			}
+			return 0
 		case wmHotkey:
 			if wparam == globalKeyID && host.callbacks.OnHotkeyTriggered != nil {
 				go host.callbacks.OnHotkeyTriggered()
@@ -615,6 +629,16 @@ func trayWndProc(hwnd windows.Handle, msg uint32, wparam, lparam uintptr) uintpt
 			return 0
 
 		case wmUpdateTip:
+			host.mu.RLock()
+			state := host.state
+			host.mu.RUnlock()
+			if state.DND {
+				host.dismissNotice()
+			} else if p := host.popup; p != nil && p.style != state.NoticeStyle {
+				if err := p.applyStyle(state.NoticeStyle); err != nil {
+					host.dismissNotice()
+				}
+			}
 			host.updateTrayTooltip(hwnd)
 			return 0
 

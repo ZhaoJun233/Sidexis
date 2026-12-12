@@ -103,6 +103,7 @@ func (d *wailsWindowDriver) Quit() {
 // App 负责向前端暴露 Wails 绑定方法、编排 5 段式后台流水线并统一管理优雅退出
 type App struct {
 	configMu         sync.Mutex
+	pillDragMu       sync.Mutex
 	rebind           func(string) error
 	setAutoStart     func(bool, string) error
 	mu               sync.Mutex
@@ -240,6 +241,7 @@ func (a *App) startup(ctx context.Context) {
 			OnToggleDND:         func() { a.ToggleDND() },
 			OnToggleAutoStart:   func() { a.toggleAutoStartFromTray() },
 			OnShow:              func() { a.showAndFocus(false) },
+			OnNotice:            a.focusSessionFromProtocol,
 			OnQuit:              func() { a.requestQuit() },
 			OnHotkeyTriggered:   func() { a.handleGlobalHotkey() },
 		})
@@ -255,7 +257,17 @@ func (a *App) startup(ctx context.Context) {
 	// 3. 启动独立 Notifier goroutine（受 DND 门控，失败自动降级托盘气泡）
 	if a.notifier == nil {
 		a.notifier = notify.New(notify.Options{
-			IsDND: a.isDND,
+			IsDND:     a.isDND,
+			IsPrivate: func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.cfg.PrivacyMode },
+			SendToast: func(ctx context.Context, payload string) error {
+				a.mu.Lock()
+				th := a.trayHost
+				a.mu.Unlock()
+				if th == nil {
+					return errors.New("托盘不可用")
+				}
+				return th.ShowNotice(ctx, payload)
+			},
 			Fallback: func(title, body string) error {
 				a.mu.Lock()
 				th := a.trayHost
@@ -1095,7 +1107,7 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 	}
 
 	// 7. 同步窗口贴边布局、置顶与托盘菜单状态
-	if next.Collapsed != prev.Collapsed || next.DockEdge != prev.DockEdge || next.VerticalOffset != prev.VerticalOffset {
+	if next.Collapsed != prev.Collapsed || patch.DockEdge != nil || patch.VerticalOffset != nil {
 		a.applyWindowLayout()
 	} else if next.AlwaysOnTop != prev.AlwaysOnTop {
 		a.mu.Lock()
@@ -1134,6 +1146,7 @@ func (a *App) buildTrayState(cfg config.Config) win32.TrayState {
 		tip = "Sidexis（勿扰静音）"
 	}
 	return win32.TrayState{
+		NoticeStyle: win32.NoticeStyle{Light: cfg.Theme == config.ThemeLight, Backdrop: cfg.BackdropMode},
 		Collapsed:   cfg.Collapsed,
 		AlwaysOnTop: cfg.AlwaysOnTop,
 		DND:         cfg.DND,
@@ -1205,7 +1218,9 @@ func (a *App) applyWindowLayout() {
 	curX, curY := drv.GetPosition()
 	var work win32.WorkArea
 	var dpi uint32
-	if curX != 0 || curY != 0 {
+	if pos := cfg.Placement; pos != nil {
+		work, dpi, _ = win32.GetMonitorWorkAreaForPoint(pos.MonitorX, pos.MonitorY)
+	} else if curX != 0 || curY != 0 {
 		work, dpi, _ = win32.GetMonitorWorkAreaForPoint(curX, curY)
 	} else {
 		work, dpi, _ = win32.GetPrimaryWorkArea()
@@ -1216,8 +1231,19 @@ func (a *App) applyWindowLayout() {
 		targetWidth = win32.WideQueryWidthDIP
 	}
 	rect := win32.CalcDockRectWithWidth(work, dpi, cfg.Collapsed, targetWidth, cfg.DockEdge, cfg.VerticalOffset)
-	drv.SetSize(rect.LogicalWidth, rect.LogicalHeight)
-	drv.SetPosition(rect.RelX, rect.RelY)
+	if !cfg.Collapsed && rect.LogicalHeight > 760 {
+		rect.LogicalHeight = 760
+		rect.PhysicalHeight = (760*int(dpi) + 48) / 96
+		rect.ScreenY = work.Top + min(work.Height()-rect.PhysicalHeight, max(0, (work.Height()-rect.PhysicalHeight)/2+cfg.VerticalOffset*int(dpi)/96))
+		rect.RelY = rect.ScreenY - work.Top
+	}
+	if pos := cfg.Placement; pos != nil {
+		rect.Restore(work, pos.X, pos.Y)
+	}
+	if _, native := drv.(*wailsWindowDriver); !native || !win32.PlaceMain(rect) {
+		drv.SetSize(rect.LogicalWidth, rect.LogicalHeight)
+		drv.SetPosition(rect.RelX, rect.RelY)
+	}
 	// Wails SetPos 内部使用 HWND_TOP，定位后需重新确认置顶标志
 	drv.SetAlwaysOnTop(cfg.AlwaysOnTop)
 }
@@ -1256,48 +1282,95 @@ func (state *dragState) sample(now time.Time, x, y int, down bool) bool {
 		}
 	}
 	state.dragging = down
-	if down || state.changedAt.IsZero() || now.Sub(state.changedAt) < 300*time.Millisecond {
+	if down || state.changedAt.IsZero() {
 		return false
 	}
 	state.changedAt = time.Time{}
 	return true
 }
 
+// 胶囊比系统的最小跟踪宽度更窄，直接跟随物理光标，避免系统移动循环强制拉宽。
+func (a *App) DragPill() {
+	if !a.pillDragMu.TryLock() {
+		return
+	}
+	defer a.pillDragMu.Unlock()
+	a.mu.Lock()
+	ctx, collapsed, disabled := a.runCtx, a.cfg.Collapsed, a.disableNative
+	a.mu.Unlock()
+	if !collapsed || disabled || ctx == nil {
+		return
+	}
+	win32.DragPill(ctx, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.cfg.Collapsed })
+	if ctx.Err() != nil {
+		return
+	}
+	r, ok := win32.MainBounds()
+	if !ok {
+		return
+	}
+	work, dpi, err := win32.GetMonitorWorkAreaForPoint(r.Left+r.Width()/2, r.Top+r.Height()/2)
+	if err == nil {
+		a.persistDrag(work, dpi, r)
+	}
+}
+
 func (a *App) observeDrag(ctx context.Context) {
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(32 * time.Millisecond)
 	defer ticker.Stop()
-	x, y := a.driver.GetPosition()
-	state := dragState{x: x, y: y}
+	r, _ := win32.MainBounds()
+	state := dragState{x: r.Left, y: r.Top}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			x, y = a.driver.GetPosition()
-			if !state.sample(now, x, y, win32.DragButtonDown()) {
+			a.mu.Lock()
+			collapsed := a.cfg.Collapsed
+			a.mu.Unlock()
+			if collapsed {
+				state = dragState{}
 				continue
 			}
-			work, dpi, err := win32.GetMonitorWorkAreaForPoint(x, y)
+			r, ok := win32.MainBounds()
+			if !ok || !state.sample(now, r.Left, r.Top, win32.DragButtonDown()) {
+				continue
+			}
+			work, dpi, err := win32.GetMonitorWorkAreaForPoint(r.Left+r.Width()/2, r.Top+r.Height()/2)
 			if err != nil {
 				continue
 			}
-			a.persistDrag(work, dpi, y)
+			a.persistDrag(work, dpi, r)
 		}
 	}
 }
 
-func (a *App) persistDrag(work win32.WorkArea, dpi uint32, y int) {
+func (a *App) persistDrag(work win32.WorkArea, dpi uint32, r win32.WorkArea) {
 	a.configMu.Lock()
 	defer a.configMu.Unlock()
+	if current, ok := win32.MainBounds(); ok && current != r {
+		return
+	}
+	x, y := work.Relative(r)
+	d := win32.DockRect{PhysicalWidth: min(work.Width(), r.Width()), PhysicalHeight: min(work.Height(), r.Height())}
+	d.Restore(work, x, y)
+	if d.ScreenX != r.Left || d.ScreenY != r.Top || d.PhysicalWidth != r.Width() || d.PhysicalHeight != r.Height() {
+		win32.PlaceMain(d)
+	}
 	a.mu.Lock()
-	offset := win32.VerticalOffsetForPosition(work, dpi, a.cfg.Collapsed, y)
-	old := a.cfg.VerticalOffset
+	next, path := a.cfg.Clone(), a.cfgPath
 	a.mu.Unlock()
-	if old != offset {
-		if _, err := a.updateConfigLocked(config.Patch{VerticalOffset: &offset}); err != nil {
+	next.Placement = &config.Placement{MonitorX: work.Left + work.Width()/2, MonitorY: work.Top + work.Height()/2, X: x, Y: y}
+	next.VerticalOffset = win32.VerticalOffsetForPosition(work, dpi, next.Collapsed, d.ScreenY)
+	if path != "" {
+		if err := config.Save(path, next); err != nil {
 			log.Printf("保存拖动位置失败: %v", err)
+			return
 		}
 	}
+	a.mu.Lock()
+	a.cfg = next
+	a.mu.Unlock()
 }
 
 // refreshDiscoveryCache 执行一次纯只读本机 Agent 扫描、缓存原始未脱敏结果并向 Hub 推送柔和角标摘要

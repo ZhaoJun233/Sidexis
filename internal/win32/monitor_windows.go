@@ -3,9 +3,11 @@
 package win32
 
 import (
+	"context"
 	"math"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -37,24 +39,45 @@ var (
 	procMonitorFromPt   = user32Monitor.NewProc("MonitorFromPoint")
 	procGetMonitorInfoW = user32Monitor.NewProc("GetMonitorInfoW")
 	procGetDpiForMon    = shcoreDLL.NewProc("GetDpiForMonitor")
-	procFindWindow      = user32Monitor.NewProc("FindWindowW")
+	procFindWindow      = user32Monitor.NewProc("FindWindowExW")
+	procGetWindowRect   = user32Monitor.NewProc("GetWindowRect")
 	procWindowOwner     = user32Monitor.NewProc("GetWindowThreadProcessId")
 	procGetWindowDPI    = user32Monitor.NewProc("GetDpiForWindow")
 	procSetWindowPos    = user32Monitor.NewProc("SetWindowPos")
 )
 
-func ResizeCollapsedPill() bool {
+func mainHandle() uintptr {
 	className, _ := windows.UTF16PtrFromString("wailsWindow")
 	title, _ := windows.UTF16PtrFromString("Sidexis")
-	handle, _, _ := procFindWindow.Call(uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(title)))
-	if handle == 0 {
-		return false
+	var handle uintptr
+	for {
+		handle, _, _ = procFindWindow.Call(0, handle, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(title)))
+		if handle == 0 {
+			return 0
+		}
+		var owner uint32
+		procWindowOwner.Call(handle, uintptr(unsafe.Pointer(&owner)))
+		if owner == windows.GetCurrentProcessId() {
+			return handle
+		}
 	}
-	var owner uint32
-	procWindowOwner.Call(handle, uintptr(unsafe.Pointer(&owner)))
-	if owner != windows.GetCurrentProcessId() {
-		return false
-	}
+}
+
+func MainBounds() (WorkArea, bool) {
+	var r winRect
+	ok, _, _ := procGetWindowRect.Call(mainHandle(), uintptr(unsafe.Pointer(&r)))
+	return WorkArea{int(r.Left), int(r.Top), int(r.Right), int(r.Bottom)}, ok != 0
+}
+
+// 使用屏幕物理坐标一次性完成尺寸和位置变更，保留焦点及层级。
+func PlaceMain(r DockRect) bool {
+	const flags = 0x0004 | 0x0010 | 0x0400
+	ok, _, _ := procSetWindowPos.Call(mainHandle(), 0, uintptr(r.ScreenX), uintptr(r.ScreenY), uintptr(r.PhysicalWidth), uintptr(r.PhysicalHeight), flags)
+	return ok != 0
+}
+
+func ResizeCollapsedPill() bool {
+	handle := mainHandle()
 	dpi, _, _ := procGetWindowDPI.Call(handle)
 	if dpi == 0 {
 		return false
@@ -283,11 +306,65 @@ func maxInt(a, b int) int {
 	return b
 }
 
+func (w WorkArea) Relative(r WorkArea) (float64, float64) {
+	x := max(0, min(r.Left-w.Left, w.Width()-r.Width()))
+	y := max(0, min(r.Top-w.Top, w.Height()-r.Height()))
+	return float64(x) / float64(max(1, w.Width()-r.Width())), float64(y) / float64(max(1, w.Height()-r.Height()))
+}
+
+func (d *DockRect) Restore(w WorkArea, x, y float64) {
+	d.RelX = int(math.Round(x * float64(max(0, w.Width()-d.PhysicalWidth))))
+	d.RelY = int(math.Round(y * float64(max(0, w.Height()-d.PhysicalHeight))))
+	d.ScreenX, d.ScreenY = w.Left+d.RelX, w.Top+d.RelY
+}
+
 var procMouseState = user32Monitor.NewProc("GetAsyncKeyState")
 
 func DragButtonDown() bool {
 	state, _, _ := procMouseState.Call(1)
 	return state&0x8000 != 0
+}
+
+func DragPill(ctx context.Context, active func() bool) {
+	r, ok := MainBounds()
+	var origin point
+	read, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&origin)))
+	if !ok || read == 0 || !DragButtonDown() {
+		return
+	}
+	ticker := time.NewTicker(8 * time.Millisecond)
+	defer ticker.Stop()
+	last := origin
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !active() {
+				return
+			}
+			var pt point
+			if read, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); read == 0 {
+				return
+			}
+			if pt != last {
+				_, dpi, err := GetMonitorWorkAreaForPoint(int(pt.X), int(pt.Y))
+				if err != nil {
+					return
+				}
+				width, height := (CollapsedWidthDIP*int(dpi)+48)/96, (CollapsedHeightDIP*int(dpi)+48)/96
+				x := int(pt.X) - (int(origin.X)-r.Left)*width/max(1, r.Width())
+				y := int(pt.Y) - (int(origin.Y)-r.Top)*height/max(1, r.Height())
+				if !PlaceMain(DockRect{ScreenX: x, ScreenY: y, PhysicalWidth: width, PhysicalHeight: height}) {
+					return
+				}
+				last = pt
+			}
+			if !DragButtonDown() {
+				return
+			}
+		}
+	}
 }
 
 func VerticalOffsetForPosition(work WorkArea, dpi uint32, collapsed bool, screenY int) int {

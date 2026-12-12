@@ -13,6 +13,17 @@ import (
 	"github.com/ZhaoJun233/sidexis/internal/domain"
 )
 
+func TestPrivateNoticeBothPaths(t *testing.T) {
+	var primary, fallback string
+	n := New(Options{IsPrivate: func() bool { return true }, SendToast: func(_ context.Context, payload string) error { primary = payload; return errors.New("测试") }, Fallback: func(title, body string) error { fallback = title + body; return nil }})
+	n.Deliver(context.Background(), domain.AlertEvent{Title: `C:\Users\Demo\notes`, Body: `Bearer abcdefgh12345678`})
+	for _, s := range []string{primary, fallback} {
+		if strings.Contains(s, "Demo") || strings.Contains(s, "abcdefgh") || !strings.Contains(s, "REDACTED") {
+			t.Fatal("未脱敏")
+		}
+	}
+}
+
 func TestBuildToastXMLEscapingAndValidity(t *testing.T) {
 	// 构造含危险 XML 特殊字符和 PowerShell 注入字样的标题与正文
 	title := `警告 <script> & "报价" '单引号'`

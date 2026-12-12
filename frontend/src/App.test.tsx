@@ -242,6 +242,20 @@ describe('Sidexis 前端核心交互', () => {
     expect(screen.queryByTestId('scroll-to-bottom-btn')).not.toBeInTheDocument();
   });
 
+  it('标题和空白可以抓取，交互控件保留点击和滚动', () => {
+    const invoke = vi.fn();
+    window.WailsInvoke = invoke;
+    const { container } = render(<App initialSnapshot={buildRichSnapshot()} />);
+    for (const target of [screen.getByText('Sidexis'), container.querySelector('main')!, screen.getByLabelText('锁定会话')]) {
+      fireEvent.pointerDown(target, { button: 0, buttons: 1, screenX: 10, screenY: 10 });
+      fireEvent.pointerMove(target, { buttons: 1, screenX: 30, screenY: 20 });
+      fireEvent.pointerUp(target);
+      fireEvent.wheel(target, { deltaY: 40 });
+    }
+    expect(invoke.mock.calls).toEqual([['drag'], ['drag']]);
+    delete window.WailsInvoke;
+  });
+
   it('折叠胶囊态展示核心 4 信号且点击触发恢复展开', () => {
     const collapsedSnap = buildRichSnapshot({
       config: { ...EMPTY_SNAPSHOT.config, collapsed: true, dnd: true },
@@ -252,7 +266,20 @@ describe('Sidexis 前端核心交互', () => {
     expect(screen.getByTestId('pill-subagent-badge')).toHaveTextContent('1');
     expect(screen.getByTestId('pill-dnd-dot')).toHaveAttribute('title', '勿扰静音已开启');
 
-    fireEvent.click(screen.getByTestId('collapsed-pill'));
+    const target = screen.getByTestId('pill-percent');
+    const dragPill = vi.fn();
+    window.go!.main!.App!.DragPill = dragPill;
+    fireEvent.pointerDown(target, { button: 0, buttons: 1, screenX: 10, screenY: 10 });
+    fireEvent.pointerMove(target, { buttons: 1, screenX: 17, screenY: 18 });
+    fireEvent.pointerUp(target);
+    fireEvent.click(target, { detail: 1 });
+    expect(dragPill).toHaveBeenCalledOnce();
+    expect(window.go?.main?.App?.ToggleCollapsed).not.toHaveBeenCalled();
+    fireEvent.pointerDown(target, { button: 0, buttons: 1, screenX: 10, screenY: 10 });
+    fireEvent.pointerMove(target, { buttons: 1, screenX: 11, screenY: 11 });
+    fireEvent.pointerUp(target);
+    fireEvent.click(target, { detail: 1 });
+    delete window.WailsInvoke;
     expect(window.go?.main?.App?.ToggleCollapsed).toHaveBeenCalledTimes(1);
   });
 

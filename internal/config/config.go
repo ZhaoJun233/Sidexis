@@ -152,9 +152,18 @@ type Config struct {
 	Collapsed            bool                           `json:"collapsed"`
 	DockEdge             string                         `json:"dockEdge"`
 	VerticalOffset       int                            `json:"verticalOffset"`
+	Placement            *Placement                     `json:"placement,omitempty"`
 	Hotkey               string                         `json:"hotkey"`
 	AutoStart            bool                           `json:"autoStart"`
 	MockMode             bool                           `json:"mockMode"`
+}
+
+// Placement 以工作区内参考点选屏，以可移动范围的比例还原不同尺寸和缩放下的位置。
+type Placement struct {
+	MonitorX int     `json:"monitorX"`
+	MonitorY int     `json:"monitorY"`
+	X        float64 `json:"x"`
+	Y        float64 `json:"y"`
 }
 
 type QuotaChange struct {
@@ -459,9 +468,11 @@ func (c Config) ApplyPatch(p Patch) Config {
 		next.Collapsed = *p.Collapsed
 	}
 	if p.DockEdge != nil {
+		next.Placement = nil
 		next.DockEdge = strings.ToLower(strings.TrimSpace(*p.DockEdge))
 	}
 	if p.VerticalOffset != nil {
+		next.Placement = nil
 		next.VerticalOffset = *p.VerticalOffset
 	}
 	if p.Hotkey != nil {
@@ -480,6 +491,10 @@ func (c Config) ApplyPatch(p Patch) Config {
 // Clone 深拷贝配置对象，避免外部共享 map 或 slice 引发竞态
 func (c Config) Clone() Config {
 	cloned := c
+	if c.Placement != nil {
+		pos := *c.Placement
+		cloned.Placement = &pos
+	}
 	cloned.ModelWindowOverrides = make(map[string]int, len(c.ModelWindowOverrides))
 	maps.Copy(cloned.ModelWindowOverrides, c.ModelWindowOverrides)
 	cloned.SessionAliases = make(map[string]string, len(c.SessionAliases))
@@ -525,6 +540,9 @@ func containsRedactedPathPlaceholder(p string) bool {
 
 // Normalize 校验并修正所有配置边界字段，确保内部包消费合法配置
 func (c *Config) Normalize() {
+	if p := c.Placement; p != nil && (p.X < 0 || p.X > 1 || p.Y < 0 || p.Y > 1 || p.MonitorX < -1<<31 || p.MonitorX >= 1<<31 || p.MonitorY < -1<<31 || p.MonitorY >= 1<<31) {
+		c.Placement = nil
+	}
 	home, _ := os.UserHomeDir()
 	if c.ClaudeDir == "" && home != "" {
 		c.ClaudeDir = filepath.Join(home, ".claude")

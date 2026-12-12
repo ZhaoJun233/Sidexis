@@ -231,11 +231,11 @@ export function TopBar({
   }, [sessions]);
 
   return (
-    <header className="sx-topbar wails-drag relative shrink-0 select-none">
+    <header className="sx-topbar relative shrink-0 select-none">
       {/* 显式拖拽把手 */}
       <div
         title="按住拖动窗口"
-        className="sx-brand wails-drag flex cursor-grab items-center gap-2 active:cursor-grabbing"
+        className="sx-brand flex items-center gap-2"
       >
         <img src="/sidexis.png" width="21" height="21" alt="" draggable={false} />
         <span>Sidexis</span>

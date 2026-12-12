@@ -1,4 +1,5 @@
 import { Bell, BellOff, GripHorizontal } from 'lucide-react';
+import { useWindowDrag } from '../hooks/useWindowDrag';
 import type { AppSnapshot } from '../types/sidexis';
 import { formatPercent, getContextLevelStyles } from '../utils/format';
 
@@ -10,6 +11,7 @@ interface CollapsedPillProps {
 // 极简毛玻璃胶囊折叠态（40px × 150px）：竖向水位灯柱、预警刻度、活跃子 Agent 徽章与勿扰状态点
 export function CollapsedPill({ snapshot, onExpand }: CollapsedPillProps) {
   const session = snapshot.activeSession;
+  const drag = useWindowDrag(true);
   const ratio = session?.context.ratio ?? 0;
   const level = session?.context.level ?? 'green';
   const warnBottomPct = Math.max(
@@ -42,27 +44,23 @@ export function CollapsedPill({ snapshot, onExpand }: CollapsedPillProps) {
 
 
   return (
-    <div
+    <button
+      {...drag}
+      type="button"
+      data-testid="collapsed-pill"
+      aria-label="展开 Sidexis 侧边栏"
+      title={`拖动移动，点击展开 Sidexis（${snapshot.config.hotkey}）`}
+      onClick={onExpand}
       data-backdrop={snapshot.config.backdropMode}
       data-theme={snapshot.config.theme ?? 'dark'}
       className="sx-shell sx-pill flex h-full w-full flex-col items-center border transition-colors"
     >
-      {/* 顶部微拖拽条 */}
-      <div
-        title="按住拖动胶囊"
-        className="wails-drag flex h-4 w-full shrink-0 cursor-grab items-center justify-center text-[#94A3B8] transition-colors hover:text-[#CBD5E1] active:cursor-grabbing"
-      >
+      <div className="flex h-4 w-full shrink-0 items-center justify-center text-[#94A3B8]">
         <GripHorizontal className="pointer-events-none h-3 w-3" />
       </div>
 
-      {/* 主体点击区域：点击整颗胶囊切换回 320px 展开态 */}
-      <button
-        type="button"
-        data-testid="collapsed-pill"
-        aria-label="展开 Sidexis 侧边栏"
-        title={`点击展开 Sidexis（${snapshot.config.hotkey}）`}
-        onClick={onExpand}
-        className="wails-no-drag flex min-h-0 w-full flex-1 flex-col items-center justify-between px-1.5 pt-0.5 pb-2"
+      <div
+        className="flex min-h-0 w-full flex-1 flex-col items-center justify-between px-1.5 pt-0.5 pb-2"
       >
         {/* 信号 1：带黄/红线微刻度的竖向 Token 上下文水位条 + 百分比 */}
         <div className="flex flex-col items-center gap-1">
@@ -111,7 +109,7 @@ export function CollapsedPill({ snapshot, onExpand }: CollapsedPillProps) {
         >
           {snapshot.config.dnd ? <BellOff size={13} /> : <Bell size={13} />}
         </span>
-      </button>
-    </div>
+      </div>
+    </button>
   );
 }

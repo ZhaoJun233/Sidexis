@@ -11,6 +11,7 @@ import { SubagentPanel } from './components/SubagentPanel';
 import { TopBar } from './components/TopBar';
 import { WideQueryPanel } from './components/WideQueryPanel';
 import { useSidexisState } from './hooks/useSidexisState';
+import { useWindowDrag } from './hooks/useWindowDrag';
 import type { AppSnapshot, CurrencyCode } from './types/sidexis';
 
 interface AppProps {
@@ -23,6 +24,7 @@ const MAX_TREND_POINTS = 24;
 // Sidexis 根视图：毛玻璃半透明外框，协调圆盘占用比例、多图统计台、子 Agent 层级与可折叠精简日志区
 export default function App({ initialSnapshot }: AppProps) {
   const { snapshot, actions } = useSidexisState(initialSnapshot);
+  const drag = useWindowDrag();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
 
@@ -90,6 +92,7 @@ export default function App({ initialSnapshot }: AppProps) {
   return (
     <div
       data-testid="sidexis-shell"
+      {...drag}
       data-backdrop={snapshot.config.backdropMode}
       data-theme={snapshot.config.theme ?? 'dark'}
       data-wide={wideMode ? 'true' : 'false'}
@@ -212,7 +215,7 @@ export default function App({ initialSnapshot }: AppProps) {
       ) : (
         /* 无活跃会话空态：清晰说明只读监听状态并提供一键 Mock 演示回放入口 */
         <main className="flex flex-1 flex-col items-center justify-center gap-3.5 px-6 text-center">
-          <img src="/sidexis.png" alt="Sidexis" width="54" height="54" />
+          <img src="/sidexis.png" alt="Sidexis" width="54" height="54" draggable={false} />
           <div className="space-y-1.5">
             <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#F8FAFC]">
               等待 Agent 会话

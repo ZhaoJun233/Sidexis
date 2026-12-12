@@ -11,6 +11,7 @@ import {
 
 // 声明 Wails v2 在 WebView2 中注入的全局桥接对象，确保脱离桌面运行时单测也能安全降级
 interface WailsAppBridge {
+  DragPill?: () => Promise<void>;
   GetSnapshot?: () => Promise<AppSnapshot>;
   SelectSession?: (sessionID: string) => Promise<void>;
   TogglePin?: () => Promise<boolean>;
