@@ -40,15 +40,16 @@ func ResolveRealPath(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+	resolved, evalErr := filepath.EvalSymlinks(path)
+	// 目录联接可能在 EvalSymlinks 成功后仍保留原路径，优先使用句柄指向的物理路径。
+	final, err := resolveFinalPathWin32(path)
+	if err == nil && final != "" {
+		return filepath.Clean(final), nil
+	}
+	if evalErr == nil {
 		return filepath.Clean(resolved), nil
 	}
-	// Windows 嵌套跨盘 Junction 场景下 EvalSymlinks 可能返回路径不存在，回退调用 Win32 GetFinalPathNameByHandle
-	if resolved, err := resolveFinalPathWin32(path); err == nil && resolved != "" {
-		return filepath.Clean(resolved), nil
-	} else {
-		return filepath.Clean(path), err
-	}
+	return filepath.Clean(path), err
 }
 
 func resolveFinalPathWin32(path string) (string, error) {

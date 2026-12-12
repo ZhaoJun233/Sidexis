@@ -8,7 +8,7 @@ import (
 
 var (
 	// 匹配 Windows 反斜杠（含 JSON 双反斜杠转义）和正斜杠用户目录路径
-	reWinBackslashUser = regexp.MustCompile(`(?i)([a-z]:\\{1,2}users\\{1,2})([^\\/\s"'` + "`" + `:,;)\]}]+)`)
+	reWinBackslashUser = regexp.MustCompile(`(?i)(\\{1,2}users\\{1,2})([^\\/\s"'` + "`" + `:,;)\]}]+)`)
 	reWinSlashUser     = regexp.MustCompile(`(?i)([a-z]:/users/)([^\\/\s"'` + "`" + `:,;)\]}]+)`)
 	reUnixUser         = regexp.MustCompile(`(/(?:Users|home)/)([^\\/\s"'` + "`" + `:,;)\]}]+)`)
 

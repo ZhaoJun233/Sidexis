@@ -93,7 +93,7 @@ func TestAppDiscoveryPrivacyNoRedactedWritebackAndIDOperations(t *testing.T) {
 	for _, it := range scanned {
 		if it.Kind == "codex" && it.Status == domain.DiscoveryAvailable {
 			codexCandID = it.CandidateID
-			if !strings.Contains(it.DetectedPath, "<user>") {
+			if !strings.Contains(it.DetectedPath, "<user>") || strings.Contains(it.DetectedPath, `\Users\alice\`) {
 				t.Fatalf("隐私模式下 ScanLocalAgents 应对 Windows 用户目录脱敏为 <user>: %s", it.DetectedPath)
 			}
 		}
