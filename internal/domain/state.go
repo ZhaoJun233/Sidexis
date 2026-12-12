@@ -1,0 +1,328 @@
+package domain
+
+import "time"
+
+// AppSnapshot 是推送给前端的完整只读视图快照
+type AppSnapshot struct {
+	GeneratedAtMs    int64            `json:"generatedAtMs"`
+	ActiveSessionID  string           `json:"activeSessionId"`
+	Pinned           bool             `json:"pinned"`
+	MockActive       bool             `json:"mockActive"`
+	WideMode         bool             `json:"wideMode"`
+	Sessions         []SessionSummary `json:"sessions"`
+	ActiveSession    *SessionView     `json:"activeSession"`
+	Quotas           []QuotaItemView  `json:"quotas"`
+	DiscoverySummary DiscoverySummary `json:"discoverySummary"`
+	Config           ConfigSummary    `json:"config"`
+}
+
+// DiscoverySummary 汇总本机静默自动探测结果，驱动顶栏设置图标柔和角标
+type DiscoverySummary struct {
+	PendingImportCount int   `json:"pendingImportCount"`
+	ScannedAtMs        int64 `json:"scannedAtMs"`
+}
+
+// AgentDiscoveryStatus 描述本机自动探测候选的 5 态差异状态
+type AgentDiscoveryStatus string
+
+const (
+	DiscoveryAvailable          AgentDiscoveryStatus = "available"
+	DiscoveryConfiguredDisabled AgentDiscoveryStatus = "configured_disabled"
+	DiscoveryConfigured         AgentDiscoveryStatus = "configured"
+	DiscoverySharedLogPool      AgentDiscoveryStatus = "shared_log_pool"
+	DiscoveryUnsupported        AgentDiscoveryStatus = "unsupported"
+)
+
+// DiscoveredAgentView 描述单条本机自动识别出的 Agent 候选视图
+type DiscoveredAgentView struct {
+	CandidateID      string               `json:"candidateId"`
+	Kind             string               `json:"kind"`
+	DisplayName      string               `json:"displayName"`
+	SuggestedName    string               `json:"suggestedName"`
+	Supported        bool                 `json:"supported"`
+	StorageFormat    string               `json:"storageFormat"`
+	DetectedPath     string               `json:"detectedPath"`
+	RealLogPath      string               `json:"realLogPath"`
+	IsSymlink        bool                 `json:"isSymlink"`
+	CLIInstalled     bool                 `json:"cliInstalled"`
+	SessionFileCount int                  `json:"sessionFileCount"`
+	LastActiveMs     int64                `json:"lastActiveMs,omitempty"`
+	Status           AgentDiscoveryStatus `json:"status"`
+	MatchedAgentID   string               `json:"matchedAgentId,omitempty"`
+	MatchedAgentName string               `json:"matchedAgentName,omitempty"`
+	SharedWithLabel  string               `json:"sharedWithLabel,omitempty"`
+}
+
+// HiddenSessionView 描述已隐藏会话列表项，供设置页恢复展示
+type HiddenSessionView struct {
+	SessionID  string `json:"sessionId"`
+	Name       string `json:"name"`
+	Source     string `json:"source"`
+	HiddenAtMs int64  `json:"hiddenAtMs"`
+}
+
+// AgentSourceConfig 描述用户配置的单个可观测 AI Agent 数据源
+type AgentSourceConfig struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	LogDir  string `json:"logDir"`
+	Enabled bool   `json:"enabled"`
+}
+
+// ModelPricingRule 描述单条自定义模型单价规则（按子串忽略大小写匹配，顺序确定）
+type ModelPricingRule struct {
+	Pattern           string  `json:"pattern"`
+	InputPerMTok      float64 `json:"inputPerMTok"`
+	CacheWritePerMTok float64 `json:"cacheWritePerMTok"`
+	CacheReadPerMTok  float64 `json:"cacheReadPerMTok"`
+	OutputPerMTok     float64 `json:"outputPerMTok"`
+}
+
+// QuotaRuleSummary 是推送给前端的额度/预算规则摘要，严禁包含任何明文或密文凭据
+type QuotaRuleSummary struct {
+	ID            string  `json:"id"`
+	Name          string  `json:"name"`
+	Enabled       bool    `json:"enabled"`
+	Scope         string  `json:"scope"`
+	Kind          string  `json:"kind"`
+	Endpoint      string  `json:"endpoint,omitempty"`
+	AuthHeader    string  `json:"authHeader,omitempty"`
+	SecretEnv     string  `json:"secretEnv,omitempty"`
+	HasSecret     bool    `json:"hasSecret"`
+	UsedPath      string  `json:"usedPath,omitempty"`
+	LimitPath     string  `json:"limitPath,omitempty"`
+	RemainingPath string  `json:"remainingPath,omitempty"`
+	ResetAtPath   string  `json:"resetAtPath,omitempty"`
+	BudgetPeriod  string  `json:"budgetPeriod,omitempty"`
+	BudgetMetric  string  `json:"budgetMetric,omitempty"`
+	BudgetLimit   float64 `json:"budgetLimit,omitempty"`
+	WarnThreshold float64 `json:"warnThreshold"`
+	RedThreshold  float64 `json:"redThreshold"`
+}
+
+// ConfigSummary 汇总前端渲染和设置页所需的当前偏好配置
+type ConfigSummary struct {
+	Agents               []AgentSourceConfig `json:"agents"`
+	HiddenSessions       []HiddenSessionView `json:"hiddenSessions"`
+	WarnThreshold        float64             `json:"warnThreshold"`
+	RedThreshold         float64             `json:"redThreshold"`
+	ModelWindowOverrides map[string]int      `json:"modelWindowOverrides"`
+	CustomPricing        []ModelPricingRule  `json:"customPricing"`
+	Currency             string              `json:"currency"`
+	ExchangeRate         float64             `json:"exchangeRate"`
+	QuotaRules           []QuotaRuleSummary  `json:"quotaRules"`
+	QuotaPollIntervalSec int                 `json:"quotaPollIntervalSec"`
+	BackdropMode         string              `json:"backdropMode"`
+	Theme                string              `json:"theme"`
+	AlwaysOnTop          bool                `json:"alwaysOnTop"`
+	DND                  bool                `json:"dnd"`
+	PrivacyMode          bool                `json:"privacyMode"`
+	HideCost             bool                `json:"hideCost"`
+	Collapsed            bool                `json:"collapsed"`
+	DockEdge             string              `json:"dockEdge"`
+	Hotkey               string              `json:"hotkey"`
+	AutoStart            bool                `json:"autoStart"`
+	MockMode             bool                `json:"mockMode"`
+}
+
+// SessionSummary 用于顶部多会话分组下拉列表及后台告警角标展示
+type SessionSummary struct {
+	ID               string  `json:"id"`
+	Source           string  `json:"source"`
+	Name             string  `json:"name"`
+	DefaultName      string  `json:"defaultName,omitempty"`
+	HasCustomName    bool    `json:"hasCustomName,omitempty"`
+	ProjectName      string  `json:"projectName,omitempty"`
+	ProjectPath      string  `json:"projectPath"`
+	Model            string  `json:"model"`
+	Status           string  `json:"status"`
+	CurrentTokens    int64   `json:"currentTokens"`
+	WindowTokens     int     `json:"windowTokens"`
+	ContextRatio     float64 `json:"contextRatio"`
+	AlertLevel       string  `json:"alertLevel"`
+	RunningSubagents int     `json:"runningSubagents"`
+	UpdatedAtMs      int64   `json:"updatedAtMs"`
+}
+
+// SessionView 是当前聚焦会话的完整观测详情
+type SessionView struct {
+	ID                     string              `json:"id"`
+	Source                 string              `json:"source"`
+	Name                   string              `json:"name"`
+	DefaultName            string              `json:"defaultName,omitempty"`
+	HasCustomName          bool                `json:"hasCustomName,omitempty"`
+	ProjectPath            string              `json:"projectPath"`
+	LogPath                string              `json:"logPath"`
+	Model                  string              `json:"model"`
+	Status                 string              `json:"status"`
+	StartedAtMs            int64               `json:"startedAtMs"`
+	UpdatedAtMs            int64               `json:"updatedAtMs"`
+	Context                ContextMeterView    `json:"context"`
+	Speed                  SpeedSummaryView    `json:"speed"`
+	Subagents              []SubagentView      `json:"subagents"`
+	ArchivedSubagents      []SubagentView      `json:"archivedSubagents"`
+	Logs                   []LogEntry          `json:"logs"`
+	Requests               []RequestMetricView `json:"requests"`
+	PendingPermissionCount int                 `json:"pendingPermissionCount"`
+	ErrorCount             int                 `json:"errorCount"`
+}
+
+// ContextMeterView 描述顶部上下文水位进度条与次级用量信息行
+type ContextMeterView struct {
+	CurrentTokens            int64   `json:"currentTokens"`
+	WindowTokens             int     `json:"windowTokens"`
+	Ratio                    float64 `json:"ratio"`
+	Level                    string  `json:"level"`
+	WarnThreshold            float64 `json:"warnThreshold"`
+	RedThreshold             float64 `json:"redThreshold"`
+	TotalInputTokens         int64   `json:"totalInputTokens"`
+	TotalOutputTokens        int64   `json:"totalOutputTokens"`
+	TotalCacheCreationTokens int64   `json:"totalCacheCreationTokens"`
+	TotalCacheReadTokens     int64   `json:"totalCacheReadTokens"`
+	CacheHitRate             float64 `json:"cacheHitRate"`
+	EstimatedCostUSD         float64 `json:"estimatedCostUsd"`
+	HasCost                  bool    `json:"hasCost"`
+	CompactCount             int     `json:"compactCount"`
+	WindowOverride           int     `json:"windowOverride"`
+}
+
+// SubagentView 描述中部面板单个子 Agent 卡片状态
+type SubagentView struct {
+	ID            string         `json:"id"`
+	ParentID      string         `json:"parentId,omitempty"`
+	ToolUseID     string         `json:"toolUseId,omitempty"`
+	Name          string         `json:"name"`
+	AgentType     string         `json:"agentType"`
+	Model         string         `json:"model,omitempty"`
+	ActionSummary string         `json:"actionSummary"`
+	SpawnDepth    int            `json:"spawnDepth"`
+	IsAsync       bool           `json:"isAsync"`
+	Status        SubagentStatus `json:"status"`
+	StartedAtMs   int64          `json:"startedAtMs"`
+	UpdatedAtMs   int64          `json:"updatedAtMs"`
+	FinishedAtMs  int64          `json:"finishedAtMs,omitempty"`
+	DurationMs    int64          `json:"durationMs"`
+	Archived      bool           `json:"archived"`
+}
+
+// LogEntry 描述底部精简日志流的单个高信噪比节点
+type LogEntry struct {
+	ID           string `json:"id"`
+	Kind         string `json:"kind"`
+	TimestampMs  int64  `json:"timestampMs"`
+	SubagentID   string `json:"subagentId,omitempty"`
+	SubagentName string `json:"subagentName,omitempty"`
+	Title        string `json:"title"`
+	Summary      string `json:"summary"`
+	Detail       string `json:"detail,omitempty"`
+	RawPayload   string `json:"rawPayload,omitempty"`
+	ToolUseID    string `json:"toolUseId,omitempty"`
+	ToolName     string `json:"toolName,omitempty"`
+	IsError      bool   `json:"isError"`
+}
+
+// AlertKind 定义分级通知告警类别
+type AlertKind string
+
+const (
+	AlertRedline           AlertKind = "redline"
+	AlertError             AlertKind = "error"
+	AlertWaitingPermission AlertKind = "waiting_permission"
+	AlertSubagentDone      AlertKind = "subagent_done"
+	AlertQuotaWarn         AlertKind = "quota_warn"
+	AlertQuotaCritical     AlertKind = "quota_critical"
+)
+
+// QuotaItemView 描述展示在额度条中的单条订阅额度或本地预算状态
+type QuotaItemView struct {
+	ID            string  `json:"id"`
+	Name          string  `json:"name"`
+	Scope         string  `json:"scope"`
+	ProviderKind  string  `json:"providerKind"`
+	Unit          string  `json:"unit"`
+	Used          float64 `json:"used"`
+	Limit         float64 `json:"limit"`
+	Remaining     float64 `json:"remaining"`
+	Ratio         float64 `json:"ratio"`
+	ResetAtMs     int64   `json:"resetAtMs,omitempty"`
+	WarnThreshold float64 `json:"warnThreshold"`
+	RedThreshold  float64 `json:"redThreshold"`
+	Status        string  `json:"status"`
+	ErrorMessage  string  `json:"errorMessage,omitempty"`
+	UpdatedAtMs   int64   `json:"updatedAtMs"`
+}
+
+// RequestMetricView 描述单次 LLM 请求的完整速度、Token 构成与费用视图
+type RequestMetricView struct {
+	ID                  string  `json:"id"`
+	SessionID           string  `json:"sessionId"`
+	SessionName         string  `json:"sessionName"`
+	Source              string  `json:"source"`
+	SubagentID          string  `json:"subagentId,omitempty"`
+	SubagentName        string  `json:"subagentName,omitempty"`
+	IsSubagent          bool    `json:"isSubagent"`
+	Model               string  `json:"model"`
+	TimestampMs         int64   `json:"timestampMs"`
+	TotalDurationMs     int64   `json:"totalDurationMs"`
+	TTFTMs              int64   `json:"ttftMs"`
+	TTFTApproximate     bool    `json:"ttftApproximate"`
+	ThinkingMs          int64   `json:"thinkingMs,omitempty"`
+	ToolStreamMs        int64   `json:"toolStreamMs,omitempty"`
+	TokensPerSec        float64 `json:"tokensPerSec"`
+	TokensPerSecApprox  bool    `json:"tokensPerSecApprox"`
+	InputTokens         int64   `json:"inputTokens"`
+	CacheCreationTokens int64   `json:"cacheCreationTokens"`
+	CacheReadTokens     int64   `json:"cacheReadTokens"`
+	OutputTokens        int64   `json:"outputTokens"`
+	CostUSD             float64 `json:"costUsd"`
+	HasCost             bool    `json:"hasCost"`
+	Status              string  `json:"status"`
+	ErrorSummary        string  `json:"errorSummary,omitempty"`
+}
+
+// SpeedSummaryView 描述单个会话的速度概览指标
+type SpeedSummaryView struct {
+	RequestCount       int     `json:"requestCount"`
+	AvgTTFTMs          int64   `json:"avgTtftMs"`
+	P95TTFTMs          int64   `json:"p95TtftMs"`
+	AvgDurationMs      int64   `json:"avgDurationMs"`
+	AvgTokensPerSec    float64 `json:"avgTokensPerSec"`
+	LastTokensPerSec   float64 `json:"lastTokensPerSec"`
+	LastTokensApprox   bool    `json:"lastTokensApprox"`
+	LastTTFTMs         int64   `json:"lastTtftMs"`
+	LastTTFTApprox     bool    `json:"lastTtftApprox"`
+	LastTotalDuration  int64   `json:"lastTotalDurationMs"`
+}
+
+// QueryKPI 描述跨会话宽查询视图的顶部汇总 KPI
+type QueryKPI struct {
+	TotalRequests   int     `json:"totalRequests"`
+	TotalCostUSD    float64 `json:"totalCostUsd"`
+	HasCost         bool    `json:"hasCost"`
+	AvgTTFTMs       int64   `json:"avgTtftMs"`
+	P95TTFTMs       int64   `json:"p95TtftMs"`
+	AvgDurationMs   int64   `json:"avgDurationMs"`
+	AvgTokensPerSec float64 `json:"avgTokensPerSec"`
+	CacheHitRate    float64 `json:"cacheHitRate"`
+	TotalTokens     int64   `json:"totalTokens"`
+}
+
+// QueryResult 描述无数据库只读跨会话查询的返回结果
+type QueryResult struct {
+	Range         string              `json:"range"`
+	GeneratedAtMs int64               `json:"generatedAtMs"`
+	KPI           QueryKPI            `json:"kpi"`
+	Items         []RequestMetricView `json:"items"`
+}
+
+// AlertEvent 由 State Hub 产出并交由 Notifier 负责投递 Windows 通知
+type AlertEvent struct {
+	ID          string    `json:"id"`
+	Kind        AlertKind `json:"kind"`
+	SessionID   string    `json:"sessionId"`
+	SessionName string    `json:"sessionName"`
+	Title       string    `json:"title"`
+	Body        string    `json:"body"`
+	Timestamp   time.Time `json:"timestamp"`
+}

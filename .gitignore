@@ -1,0 +1,45 @@
+# 构建产物与二进制
+/build/bin/
+/dist/
+*.exe
+*.exe~
+*.syso
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# 前端依赖与编译输出
+/frontend/node_modules/
+/frontend/dist/
+/frontend/wailsjs/
+/frontend/package.json.md5
+*.tsbuildinfo
+/frontend/coverage/
+.pnpm-store/
+
+# 本机配置与敏感日志（防止误提交真实 Agent 会话数据）
+config.json
+config.json.corrupt.*.bak
+*.log
+*.pem
+*.key
+*.pfx
+*.jsonl
+.env
+.env.*
+
+# 编辑器与系统临时文件
+.vscode/
+.idea/
+*.swp
+*.tmp
+Thumbs.db
+desktop.ini
+
+# 本地索引和协作说明
+/.codegraph/
+/AGENTS.md
+/CLAUDE.md
