@@ -139,6 +139,7 @@ export interface QuotaRulePatch {
 }
 
 export interface ConfigSummary {
+  subscriptions?: { id: string; provider: string; account: string }[];
   agents: AgentSourceConfig[];
   hiddenSessions?: HiddenSessionView[];
   warnThreshold: number;
@@ -163,6 +164,7 @@ export interface ConfigSummary {
 }
 
 export interface ConfigPatch {
+  subscriptionChange?: { id?: string; document?: string; remove?: boolean };
   quotaChange?: { id: string; enabled: boolean } | { id: string; remove: true };
   claudeDir?: string;
   agents?: AgentSourceConfig[];
@@ -258,6 +260,13 @@ export interface LogEntry {
 }
 
 export interface QuotaItemView {
+  accountId?: string;
+  provider?: string;
+  account?: string;
+  models?: string;
+  shared?: boolean;
+  source?: string;
+  expiresAtMs?: number;
   id: string;
   name: string;
   scope: string;

@@ -122,7 +122,12 @@ func RedactSnapshot(snap AppSnapshot) AppSnapshot {
 	if len(snap.Quotas) > 0 {
 		quotas := make([]QuotaItemView, len(snap.Quotas))
 		for i, q := range snap.Quotas {
-			q.Name = RedactText(q.Name)
+			if q.AccountID != "" {
+				q.Account = "账号 · " + shortAccount(q.AccountID)
+				q.Name, q.Models = "额度池", ""
+			} else {
+				q.Name = RedactText(q.Name)
+			}
 			q.Scope = RedactText(q.Scope)
 			q.Unit = RedactText(q.Unit)
 			q.ErrorMessage = RedactText(q.ErrorMessage)
@@ -135,7 +140,13 @@ func RedactSnapshot(snap AppSnapshot) AppSnapshot {
 	return snap
 }
 
+func shortAccount(id string) string { return id[:min(6, len(id))] }
+
 func RedactConfig(cfg ConfigSummary) ConfigSummary {
+	cfg.Subscriptions = append([]SubscriptionAccount(nil), cfg.Subscriptions...)
+	for i, sub := range cfg.Subscriptions {
+		cfg.Subscriptions[i].Account = "账号 · " + shortAccount(sub.ID)
+	}
 	cfg.QuotaRules = append([]QuotaRuleSummary{}, cfg.QuotaRules...)
 	for index := range cfg.QuotaRules {
 		rule := &cfg.QuotaRules[index]

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -549,6 +550,16 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		close(cmd.replyDone)
 
 	case cmdUpdateConfig:
+		if h.cfg.QuotaRevision != cmd.cfg.QuotaRevision {
+			for _, old := range h.externalQuotas {
+				for _, prev := range h.cfg.QuotaRules {
+					if old.ID == prev.ID && !slices.Contains(cmd.cfg.QuotaRules, prev) {
+						h.alerts.ResetQuota(old.ID)
+					}
+				}
+			}
+			h.externalQuotas = nil
+		}
 		prevHidden := h.cfg.HiddenSessions
 		h.cfg = cmd.cfg.Clone()
 		h.cfg.Normalize()
@@ -603,10 +614,14 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		close(cmd.replyDone)
 
 	case cmdSetExternalQuotas:
+		if len(cmd.externalQuotas) > 0 && cmd.externalQuotas[0].Revision != h.cfg.QuotaRevision {
+			close(cmd.replyDone)
+			return
+		}
 		h.externalQuotas = cmd.externalQuotas
 		now := h.clock()
 		for _, q := range h.externalQuotas {
-			if alert := h.alerts.EvaluateQuota(q, h.activeSessionID, now); alert != nil {
+			if alert := h.alerts.EvaluateQuota(q, "", now); alert != nil {
 				h.sendAlert(*alert)
 			}
 		}
@@ -772,7 +787,10 @@ func (h *Hub) handleEvent(ev domain.SessionEvent) {
 		h.applyRequestMetric(sess, ev, ts)
 
 	case domain.EventQuotaUpdate:
-		h.applyQuotaUpdate(ev, ts, now)
+		// 真实会话日志缺少可信的端点与账号绑定，不作为订阅额度或告警依据。
+		if ev.Source == "mock" {
+			h.applyQuotaUpdate(ev, ts, now)
+		}
 	}
 
 	// 自动跟随策略：仅对可见会话生效，未 Pin 时按 3 秒防抖切换至最近活跃会话
@@ -1513,14 +1531,12 @@ func (h *Hub) buildSnapshot(now time.Time) domain.AppSnapshot {
 	})
 
 	var activeView *domain.SessionView
-	activeSource := ""
 	if sess, ok := h.sessions[h.activeSessionID]; ok && !h.isSessionHidden(sess.id) {
 		v := h.buildSessionView(sess, now)
 		activeView = &v
-		activeSource = sess.source
 	}
 
-	quotas := h.buildQuotaList(activeSource)
+	quotas := h.buildQuotaList(now)
 	cfgSummary := h.cfg.ToSummary()
 	cfgSummary.HiddenSessions = h.mergeHiddenSessionViews()
 
@@ -1856,48 +1872,28 @@ func (h *Hub) collectRequests(sessionID string) []domain.RequestMetricView {
 	return all
 }
 
-// buildQuotaList 合并被动原生额度与主动 HTTP/本地预算规则，并优先排序与当前聚焦会话最相关的条目
-func (h *Hub) buildQuotaList(activeSource string) []domain.QuotaItemView {
+// 订阅独立于当前会话，保持账号内额度池原有顺序。
+func (h *Hub) buildQuotaList(now time.Time) []domain.QuotaItemView {
 	merged := make([]domain.QuotaItemView, 0, len(h.nativeQuotas)+len(h.externalQuotas))
+	for _, sub := range h.cfg.Subscriptions {
+		if len(sub.Pools) == 0 {
+			merged = append(merged, domain.QuotaItemView{ID: "subscription:" + sub.ID, ProviderKind: "subscription", AccountID: sub.ID, Account: sub.Account, Provider: sub.Provider, Name: "待刷新", Source: "用户导入", Status: "unknown"})
+		}
+		merged = append(merged, sub.Pools...)
+	}
+	merged = append(merged, h.externalQuotas...)
+	start := len(merged)
 	for _, q := range h.nativeQuotas {
 		merged = append(merged, q)
 	}
-	merged = append(merged, h.externalQuotas...)
-
-	normActive := strings.ToLower(strings.TrimSpace(activeSource))
-	relevanceScore := func(q domain.QuotaItemView) int {
-		scope := strings.ToLower(strings.TrimSpace(q.Scope))
-		if normActive != "" && scope == normActive {
-			return 0
+	sort.Slice(merged[start:], func(i, j int) bool { return merged[start+i].ID < merged[start+j].ID })
+	for i := range merged {
+		q := &merged[i]
+		if q.ResetAtMs > 0 && now.UnixMilli() >= q.ResetAtMs || q.ExpiresAtMs > 0 && now.UnixMilli() >= q.ExpiresAtMs {
+			q.Status = "stale"
+			q.Used, q.Limit, q.Remaining, q.Ratio = 0, 0, 0, 0
 		}
-		// 匹配 Agent ID 对应的源名（如 claude-default -> claude）
-		for _, ag := range h.cfg.Agents {
-			if strings.EqualFold(ag.ID, q.Scope) &&
-				(strings.EqualFold(ag.Name, activeSource) || (ag.ID == "claude-default" && normActive == "claude")) {
-				return 0
-			}
-		}
-		if scope == "" || scope == config.QuotaScopeGlobal {
-			return 1
-		}
-		return 2
 	}
-
-	sort.Slice(merged, func(i, j int) bool {
-		si, sj := relevanceScore(merged[i]), relevanceScore(merged[j])
-		if si != sj {
-			return si < sj
-		}
-		if merged[i].ProviderKind != merged[j].ProviderKind {
-			// 被动原生额度优先于外部 HTTP，外部 HTTP 优先于本地预算兜底
-			order := map[string]int{"native": 0, "new_api": 1, "openrouter": 1, "custom_http": 1, "local_budget": 2}
-			oi, oj := order[merged[i].ProviderKind], order[merged[j].ProviderKind]
-			if oi != oj {
-				return oi < oj
-			}
-		}
-		return merged[i].ID < merged[j].ID
-	})
 	return merged
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -126,6 +127,7 @@ func (m *Manager) Run(ctx context.Context) {
 
 		case nextCfg := <-m.cfgCh:
 			m.mu.Lock()
+			clear(m.backoff)
 			m.cfg = nextCfg
 			m.mu.Unlock()
 			nextInterval := m.currentInterval()
@@ -227,6 +229,10 @@ func (m *Manager) pollAll(ctx context.Context, force bool) []domain.QuotaItemVie
 		results = append(results, view)
 	}
 
+	for i := range results {
+		results[i].Revision = cfg.QuotaRevision
+		results[i].ExpiresAtMs = results[i].UpdatedAtMs + max(60_000, int64(cfg.QuotaPollIntervalSec)*2000)
+	}
 	if m.onUpdate != nil {
 		m.onUpdate(results)
 	}
@@ -294,9 +300,13 @@ func (m *Manager) resolveSecret(rule config.QuotaRuleRecord) (string, error) {
 		if envName == "" {
 			return "", errors.New("环境变量名为空")
 		}
+		switch strings.ToUpper(envName) {
+		case "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CODEX_API_KEY", "GITHUB_TOKEN", "GH_TOKEN":
+			return "", errors.New("请使用该渠道专属的额度凭据")
+		}
 		val := strings.TrimSpace(m.envLookup(envName))
 		if val == "" {
-			return "", fmt.Errorf("未读取到环境变量 %s", envName)
+			return "", errors.New("未读取到额度环境变量")
 		}
 		return val, nil
 	}
@@ -312,12 +322,16 @@ func (m *Manager) resolveSecret(rule config.QuotaRuleRecord) (string, error) {
 func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecord, now time.Time) (domain.QuotaItemView, error) {
 	endpoint := strings.TrimSpace(rule.Endpoint)
 	if endpoint == "" && rule.Kind == config.QuotaKindOpenRouter {
-		endpoint = "https://openrouter.ai/api/v1/auth/key"
+		endpoint = "https://openrouter.ai/api/v1/key"
 	}
 	if err := validateReadOnlyEndpoint(endpoint); err != nil {
 		return domain.QuotaItemView{}, err
 	}
 
+	u, _ := url.Parse(endpoint)
+	if rule.Kind == config.QuotaKindOpenRouter && !isLoopback(u.Hostname()) && !strings.EqualFold(u.Host, "openrouter.ai") {
+		return domain.QuotaItemView{}, errors.New("OpenRouter 模板仅支持官方域名")
+	}
 	secret, err := m.resolveSecret(rule)
 	if err != nil {
 		return domain.QuotaItemView{}, err
@@ -331,6 +345,11 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Sidexis-ReadOnly-Observer/1.0")
 	if secret != "" {
+		for _, prefix := range []string{"sk-proj-", "sk-ant-", "AIza", "ghp_", "github_pat_"} {
+			if strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(secret, "Bearer ")), prefix) {
+				return domain.QuotaItemView{}, errors.New("请勿将官方凭据用于第三方额度查询")
+			}
+		}
 		if req.URL.Scheme != "https" && !isLoopback(req.URL.Hostname()) {
 			return domain.QuotaItemView{}, errors.New("携带凭据的远端请求必须使用 HTTPS")
 		}
@@ -357,11 +376,14 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return domain.QuotaItemView{}, fmt.Errorf("接口请求失败: %w", err)
+		return domain.QuotaItemView{}, errors.New("额度接口请求失败")
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if len(body) > maxResponseBytes {
+		return domain.QuotaItemView{}, errors.New("额度响应过大")
+	}
 	if err != nil {
 		return domain.QuotaItemView{}, fmt.Errorf("读取响应失败: %w", err)
 	}
@@ -375,6 +397,9 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 	}
 
 	var used, limit, remaining float64
+	if ok, exists := extractAnyPath(parsed, "success"); exists && ok == false {
+		return domain.QuotaItemView{}, errors.New("渠道返回查询失败")
+	}
 	var resetAtMs int64
 	unit := "usd"
 
@@ -392,11 +417,21 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 		return domain.QuotaItemView{}, err
 	}
 
+	if used < 0 || limit < 0 || remaining < 0 || math.IsInf(limit, 0) {
+		return domain.QuotaItemView{}, errors.New("额度数值异常")
+	}
 	ratio := 0.0
 	if limit > 0 {
 		ratio = used / limit
 	}
 	status := classifyQuotaStatus(ratio, rule.WarnThreshold, rule.RedThreshold)
+	if limit <= 0 || math.IsInf(ratio, 0) {
+		status = "unknown"
+		ratio = 0
+	}
+	if resetAtMs > 0 && resetAtMs <= now.UnixMilli() {
+		status = "stale"
+	}
 	return domain.QuotaItemView{
 		ID:            rule.ID,
 		Name:          rule.Name,
@@ -442,7 +477,11 @@ func parseOpenRouterQuota(doc any) (used, limit, remaining float64, err error) {
 	u, okU := extractFloatPath(doc, "data.usage")
 	l, okL := extractFloatPath(doc, "data.limit")
 	rem, okR := extractFloatPath(doc, "data.limit_remaining")
-	if !okU && !okL && !okR {
+	if !okU && okL && okR {
+		u = l - rem
+		okU = true
+	}
+	if !okU || !okL && !okR {
 		return 0, 0, 0, errors.New("OpenRouter 响应缺少 data.usage / data.limit 字段")
 	}
 	used = u
@@ -464,7 +503,10 @@ func parseOpenRouterQuota(doc any) (used, limit, remaining float64, err error) {
 func parseNewAPIQuota(doc any) (used, limit, remaining float64, err error) {
 	const quotaPerUSD = 500_000.0
 	if qRem, okRem := extractFloatPath(doc, "data.quota"); okRem {
-		qUsed, _ := extractFloatPath(doc, "data.used_quota")
+		qUsed, known := extractFloatPath(doc, "data.used_quota")
+		if !known {
+			return 0, 0, 0, errors.New("缺少已用额度")
+		}
 		remaining = qRem / quotaPerUSD
 		used = qUsed / quotaPerUSD
 		limit = remaining + used
@@ -473,7 +515,7 @@ func parseNewAPIQuota(doc any) (used, limit, remaining float64, err error) {
 	// 兼容 /dashboard/billing/subscription 或直接返回 used/limit 的中转站
 	u, okU := extractFloatPath(doc, "data.used")
 	l, okL := extractFloatPath(doc, "data.limit")
-	if okU || okL {
+	if okU && okL {
 		used = u
 		limit = l
 		if limit > 0 {
@@ -499,7 +541,7 @@ func parseCustomHTTPQuota(doc any, rule config.QuotaRuleRecord) (used, limit, re
 	if rule.RemainingPath != "" {
 		remaining, okR = extractFloatPath(doc, rule.RemainingPath)
 	}
-	if !okU && !okL && !okR {
+	if !(okU && okL || okU && okR || okL && okR) {
 		return 0, 0, 0, 0, errors.New("自定义 JSON 路径未匹配到有效数值")
 	}
 	if !okU && okL && okR {
@@ -574,7 +616,7 @@ func extractFloatPath(doc any, path string) (float64, bool) {
 		return float64(v), true
 	case string:
 		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		return f, err == nil
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	default:
 		return 0, false
 	}

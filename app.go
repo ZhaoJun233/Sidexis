@@ -229,7 +229,7 @@ func (a *App) startup(ctx context.Context) {
 
 	// 2. 启动 Windows 托盘与全局热键宿主（非测试环境）
 	if nativeEnabled {
-		if exePath != "" {
+		if exePath != "" && !a.cliMockMode {
 			if err := win32.RegisterCustomProtocol(exePath); err != nil {
 				log.Printf("注册 sidexis:// 协议失败（非致命）: %v", err)
 			}
@@ -1016,6 +1016,16 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 	a.mu.Lock()
 	prev := a.cfg.Clone()
 	next := prev.ApplyPatch(patch)
+	if change := patch.SubscriptionChange; change != nil {
+		if err := next.ChangeSubscription(*change, time.Now()); err != nil {
+			a.mu.Unlock()
+			return domain.ConfigSummary{}, err
+		}
+	}
+	refreshRules := patch.QuotaChange != nil || patch.QuotaRules != nil || patch.QuotaPollIntervalSec != nil || patch.CustomPricing != nil || patch.Agents != nil
+	if refreshRules {
+		next.QuotaRevision++
+	}
 	trayHost := a.trayHost
 	nativeEnabled := !a.disableNative
 	exePath := a.exePath
@@ -1085,7 +1095,7 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 	}
 
 	// 4.5 若修改了额度规则、轮询间隔、自定义单价或 Agent 列表，热更新只读额度管理器
-	if qMgr != nil && (patch.QuotaChange != nil || patch.QuotaRules != nil || patch.QuotaPollIntervalSec != nil || patch.CustomPricing != nil || patch.Agents != nil) {
+	if qMgr != nil && refreshRules {
 		qMgr.UpdateConfig(next)
 	}
 

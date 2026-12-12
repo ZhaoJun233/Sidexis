@@ -31,6 +31,7 @@ import type {
   QuotaRuleSummary,
 } from '../types/sidexis';
 import { agentTypes } from '../types/sidexis';
+import { SubscriptionSettings } from './SubscriptionSettings';
 import { formatTime } from '../utils/format';
 
 interface SettingsViewProps {
@@ -386,7 +387,7 @@ function SettingsSession({
     const isHTTP = quotaKind !== 'local_budget';
     const endpoint =
       quotaEndpoint.trim() ||
-      (quotaKind === 'openrouter' ? 'https://openrouter.ai/api/v1/auth/key' : '');
+      (quotaKind === 'openrouter' ? 'https://openrouter.ai/api/v1/key' : '');
     if (isHTTP && !endpoint) {
       setErrorMsg('请填写只读 HTTP GET 查询地址（支持 http://127.0.0.1 与 https://）');
       return;
@@ -480,6 +481,9 @@ function SettingsSession({
 
       <div className="space-y-2.5">
         {/* 多 Agent 数据源管理：已接入列表（按 ID 启停/移除） + 本机自动发现 + 折叠手动添加 */}
+        <SettingGroup title={`订阅账号（${config.subscriptions?.length || 0}）`}>
+          <SubscriptionSettings config={config} update={onUpdateConfig} />
+        </SettingGroup>
         <SettingGroup title={`观测 Agent 数据源（${agents.length}）`}>
           {agents.length === 0 ? (
             <div className="rounded-lg border border-dashed border-white/[0.12] px-2.5 py-3 text-center text-[12px] text-[#94A3B8]">
@@ -1218,7 +1222,7 @@ function SettingsSession({
         </SettingGroup>
 
         {/* 订阅额度与本地预算规则（支持多条规则、全局或指定 Agent、DPAPI 加密与环境变量引用） */}
-        <SettingGroup title={`订阅额度与本地预算（${quotaRules.length}）`}>
+        <SettingGroup title={`第三方余额与本地预算（${quotaRules.length}）`}>
           {quotaRules.length > 0 && (
             <div className="space-y-2">
               {quotaRules.map((q) => (
@@ -1370,7 +1374,7 @@ function SettingsSession({
                   onChange={(e) => setQuotaEndpoint(e.target.value)}
                   placeholder={
                     quotaKind === 'openrouter'
-                      ? 'https://openrouter.ai/api/v1/auth/key'
+                      ? 'https://openrouter.ai/api/v1/key'
                       : 'https://relay.example.com/api/user/self 或 http://127.0.0.1:...'
                   }
                   className="font-data w-full rounded-md border border-white/[0.14] bg-black/40 px-2.5 py-1.5 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8]"

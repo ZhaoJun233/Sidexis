@@ -214,7 +214,11 @@ export default function App({ initialSnapshot }: AppProps) {
         </main>
       ) : (
         /* 无活跃会话空态：清晰说明只读监听状态并提供一键 Mock 演示回放入口 */
-        <main className="flex flex-1 flex-col items-center justify-center gap-3.5 px-6 text-center">
+        <main className="flex min-h-0 flex-1 flex-col">
+          <QuotaStrip quotas={quotas} currency={currency} exchangeRate={exchangeRate}
+            hideCost={snapshot.config.hideCost} onRefresh={() => void actions.refreshQuotas()}
+            onOpenSettings={() => setSettingsOpen(true)} />
+          <div className="flex flex-1 flex-col items-center justify-center gap-3.5 px-6 text-center">
           <img src="/sidexis.png" alt="Sidexis" width="54" height="54" draggable={false} />
           <div className="space-y-1.5">
             <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#F8FAFC]">
@@ -232,6 +236,7 @@ export default function App({ initialSnapshot }: AppProps) {
             <Play className="h-4 w-4" />
             开启 Mock 演示回放
           </button>
+          </div>
         </main>
       )}
     </div>

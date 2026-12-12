@@ -48,7 +48,7 @@ const (
 
 	// QuotaKindNewAPI 表示 New-API / One-API 兼容只读额度查询模板
 	QuotaKindNewAPI = "new_api"
-	// QuotaKindOpenRouter 表示 OpenRouter /api/v1/auth/key 只读额度查询模板
+	// QuotaKindOpenRouter 表示 OpenRouter /api/v1/key 只读额度查询模板
 	QuotaKindOpenRouter = "openrouter"
 	// QuotaKindCustomHTTP 表示通用自定义 HTTP GET + JSON 路径映射模板
 	QuotaKindCustomHTTP = "custom_http"
@@ -131,6 +131,8 @@ type QuotaRulePatch struct {
 
 // Config 保存 Sidexis 用户偏好，以单文件 JSON 持久化到 %APPDATA%\Sidexis\config.json
 type Config struct {
+	Subscriptions        []SubscriptionRecord           `json:"subscriptions,omitempty"`
+	QuotaRevision        uint64                         `json:"-"`
 	ClaudeDir            string                         `json:"claudeDir"`
 	Agents               []domain.AgentSourceConfig     `json:"agents"`
 	SessionAliases       map[string]string              `json:"sessionAliases,omitempty"`
@@ -174,6 +176,7 @@ type QuotaChange struct {
 
 // Patch 表示前端设置页提交的局部配置更新载荷
 type Patch struct {
+	SubscriptionChange   *SubscriptionChange         `json:"subscriptionChange,omitempty"`
 	QuotaChange          *QuotaChange                `json:"quotaChange,omitempty"`
 	ClaudeDir            *string                     `json:"claudeDir,omitempty"`
 	Agents               *[]domain.AgentSourceConfig `json:"agents,omitempty"`
@@ -406,10 +409,10 @@ func (c Config) ApplyPatch(p Patch) Config {
 		}
 	} else if p.QuotaRules != nil {
 		// 保留既有规则已加密落盘的凭据，除非显式清除或传入新密文
-		existingSecrets := make(map[string]string, len(c.QuotaRules))
+		existingSecrets := make(map[string]QuotaRuleRecord, len(c.QuotaRules))
 		for _, r := range c.QuotaRules {
 			if r.ID != "" && r.EncryptedSecret != "" {
-				existingSecrets[r.ID] = r.EncryptedSecret
+				existingSecrets[r.ID] = r
 			}
 		}
 		updated := make([]QuotaRuleRecord, 0, len(*p.QuotaRules))
@@ -418,7 +421,10 @@ func (c Config) ApplyPatch(p Patch) Config {
 			if rp.ClearSecret {
 				enc = ""
 			} else if enc == "" {
-				enc = existingSecrets[rp.ID]
+				old := existingSecrets[rp.ID]
+				if old.Endpoint == rp.Endpoint && old.Kind == rp.Kind && old.AuthHeader == rp.AuthHeader && old.SecretEnv == rp.SecretEnv && old.Name == rp.Name {
+					enc = old.EncryptedSecret
+				}
 			}
 			updated = append(updated, QuotaRuleRecord{
 				ID:              rp.ID,
@@ -491,6 +497,10 @@ func (c Config) ApplyPatch(p Patch) Config {
 // Clone 深拷贝配置对象，避免外部共享 map 或 slice 引发竞态
 func (c Config) Clone() Config {
 	cloned := c
+	cloned.Subscriptions = append([]SubscriptionRecord(nil), c.Subscriptions...)
+	for i, sub := range cloned.Subscriptions {
+		cloned.Subscriptions[i].Pools = append([]domain.QuotaItemView(nil), sub.Pools...)
+	}
 	if c.Placement != nil {
 		pos := *c.Placement
 		cloned.Placement = &pos
@@ -540,6 +550,7 @@ func containsRedactedPathPlaceholder(p string) bool {
 
 // Normalize 校验并修正所有配置边界字段，确保内部包消费合法配置
 func (c *Config) Normalize() {
+	c.normalizeSubscriptions()
 	if p := c.Placement; p != nil && (p.X < 0 || p.X > 1 || p.Y < 0 || p.Y > 1 || p.MonitorX < -1<<31 || p.MonitorX >= 1<<31 || p.MonitorY < -1<<31 || p.MonitorY >= 1<<31) {
 		c.Placement = nil
 	}
@@ -753,7 +764,7 @@ func (c *Config) Normalize() {
 			}
 			endpoint := strings.TrimSpace(r.Endpoint)
 			if endpoint == "" && kind == QuotaKindOpenRouter {
-				endpoint = "https://openrouter.ai/api/v1/auth/key"
+				endpoint = "https://openrouter.ai/api/v1/key"
 			}
 			limit := r.BudgetLimit
 			if limit < 0 {
@@ -902,7 +913,12 @@ func (c Config) ToSummary() domain.ConfigSummary {
 			RedThreshold:  r.RedThreshold,
 		})
 	}
+	accounts := make([]domain.SubscriptionAccount, 0, len(c.Subscriptions))
+	for _, sub := range c.Subscriptions {
+		accounts = append(accounts, sub.SubscriptionAccount)
+	}
 	return domain.ConfigSummary{
+		Subscriptions:        accounts,
 		Agents:               agents,
 		HiddenSessions:       hiddenViews,
 		WarnThreshold:        c.WarnThreshold,

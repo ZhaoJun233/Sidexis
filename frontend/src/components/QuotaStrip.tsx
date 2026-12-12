@@ -1,260 +1,84 @@
 import { useEffect, useState } from 'react';
-import {
-  AlertCircle,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Gauge,
-  History,
-  RefreshCw,
-} from 'lucide-react';
-import type { CurrencyCode, QuotaItemView } from '../types/sidexis';
-import { formatPercent, formatQuotaAmount, formatResetCountdown } from '../utils/format';
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Gauge, RefreshCw, Settings } from 'lucide-react';
+import type { QuotaItemView } from '../types/sidexis';
+import { formatQuotaAmount } from '../utils/format';
 
 interface QuotaStripProps {
   quotas: QuotaItemView[];
-  currency: CurrencyCode | string;
+  currency: string;
   exchangeRate: number;
   hideCost: boolean;
   onRefresh: () => void;
   onOpenSettings: () => void;
 }
 
-function quotaTone(status: string, ratio: number, warnT: number, redT: number): {
-  bar: string;
-  text: string;
-} {
-  if (status === 'error') {
-    return {
-      bar: 'bg-rose-500/70',
-      text: 'text-rose-300',
-    };
-  }
-  const w = warnT > 0 ? warnT : 0.8;
-  const r = redT > w ? redT : 0.95;
-  if (status === 'critical' || ratio >= r) {
-    return {
-      bar: 'bg-rose-500',
-      text: 'text-rose-300',
-    };
-  }
-  if (status === 'warn' || ratio >= w) {
-    return {
-      bar: 'bg-amber-400',
-      text: 'text-amber-200',
-    };
-  }
-  return {
-    bar: 'bg-emerald-400',
-    text: 'text-emerald-300',
-  };
-}
+const channels: Record<string, string> = {
+  native: '模拟数据', local_budget: '本地预算', openrouter: '第三方余额 · OpenRouter',
+  new_api: '第三方余额 · New API', custom_http: '第三方余额 · 自定义 GET',
+};
+const units: Record<string, string> = { percent: '%', credits: ' 积分', requests: ' 次', tokens: ' Token' };
+const button = 'rounded p-1 text-slate-300 hover:bg-white/10';
 
-// 紧贴 ContextMeter 下方的单行紧凑「额度 / 预算」条，多规则时支持左右切换与一键展开
-export function QuotaStrip({
-  quotas,
-  currency,
-  exchangeRate,
-  hideCost,
-  onRefresh,
-  onOpenSettings,
-}: QuotaStripProps) {
-  const [activeIdx, setActiveIdx] = useState(0);
+export function QuotaStrip({ quotas, currency, exchangeRate, hideCost, onRefresh, onOpenSettings }: QuotaStripProps) {
+  const [selected, setSelected] = useState('');
   const [expanded, setExpanded] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    if (activeIdx >= quotas.length) {
-      setActiveIdx(0);
-    }
-  }, [quotas.length, activeIdx]);
-
-  const handleRefresh = () => {
-    setRefreshing(true);
-    onRefresh();
-    window.setTimeout(() => setRefreshing(false), 700);
-  };
-
-  if (quotas.length === 0) {
-    return (
-      <section aria-label="订阅额度与预算" className="sx-quota shrink-0 px-2.5 pt-2">
-        <div className="sx-glass-panel flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[12px]">
-          <div className="flex min-w-0 items-center gap-1.5 text-[#CBD5E1]">
-            <Gauge className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-            <span className="truncate">暂无额度或预算规则</span>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="shrink-0 rounded-md border border-white/[0.14] bg-white/[0.07] px-2 py-0.5 text-[11.5px] font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.14] hover:text-[#F8FAFC]"
-          >
-            去配置
-          </button>
-        </div>
-      </section>
-    );
-  }
-
-  const primary = quotas[activeIdx] ?? quotas[0];
-  const tone = quotaTone(primary.status, primary.ratio, primary.warnThreshold, primary.redThreshold);
-  const pct = Math.max(0, Math.min(100, (primary.ratio || 0) * 100));
-  const countdown = formatResetCountdown(primary.resetAtMs);
-
-  const renderMetricText = (q: QuotaItemView) => {
-    if (q.status === 'error') {
-      return q.errorMessage || '查询失败（已静默退避）';
-    }
-    if (q.unit === 'percent') {
-      return `${Math.round(q.used)}% / 100%`;
-    }
-    if (q.limit > 0) {
-      return `${formatQuotaAmount(q.used, q.unit, currency, exchangeRate, hideCost)} / ${formatQuotaAmount(q.limit, q.unit, currency, exchangeRate, hideCost)}`;
-    }
-    return formatQuotaAmount(q.used, q.unit, currency, exchangeRate, hideCost);
-  };
-
-  return (
-    <section
-      aria-label="订阅额度与预算"
-      data-testid="quota-strip"
-      className="sx-quota shrink-0 px-2.5 pt-2"
-    >
-      <div className="sx-glass-panel px-3 py-2">
-        {/* 第 1 行：完整额度标题 + 翻页/展开/刷新控制 */}
-        <div className="flex items-center justify-between gap-1.5">
-          <div className="flex min-w-0 items-center gap-1.5">
-            {primary.status === 'error' ? (
-              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-            ) : (
-              <Gauge className={`h-3.5 w-3.5 shrink-0 ${tone.text}`} />
-            )}
-            <span
-              title={primary.name}
-              className="truncate text-[12.5px] font-medium text-[#F8FAFC]"
-            >
-              {primary.name}
-            </span>
-          </div>
-
-          <div className="sx-pager flex shrink-0 items-center gap-0.5">
-            {quotas.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  aria-label="上一条额度"
-                  onClick={() => setActiveIdx((i) => (i - 1 + quotas.length) % quotas.length)}
-                  className="rounded p-0.5 text-[#94A3B8] transition-colors hover:bg-white/[0.1] hover:text-[#F8FAFC]"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                </button>
-                <span className="tabular-nums font-data text-[11.5px] text-[#CBD5E1]">
-                  {activeIdx + 1}/{quotas.length}
-                </span>
-                <button
-                  type="button"
-                  aria-label="下一条额度"
-                  onClick={() => setActiveIdx((i) => (i + 1) % quotas.length)}
-                  className="rounded p-0.5 text-[#94A3B8] transition-colors hover:bg-white/[0.1] hover:text-[#F8FAFC]"
-                >
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label={expanded ? '收起全部额度' : '展开全部额度'}
-                  aria-expanded={expanded}
-                  onClick={() => setExpanded((v) => !v)}
-                  className="rounded p-0.5 text-[#94A3B8] transition-colors hover:bg-white/[0.1] hover:text-[#F8FAFC]"
-                >
-                  {expanded ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  )}
-                </button>
-              </>
-            )}
-
-            <button
-              type="button"
-              title="手动刷新额度与预算"
-              aria-label="刷新额度"
-              onClick={handleRefresh}
-              className="rounded p-0.5 text-[#94A3B8] transition-colors hover:bg-white/[0.1] hover:text-[#F8FAFC]"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-sky-300' : ''}`} />
-            </button>
-          </div>
-        </div>
-
-        {/* 第 2 行：舒展进度条 + 清晰数值 + 重置倒计时 */}
-        <div className="mt-1.5 flex items-center gap-2">
-          {primary.status === 'error' ? (
-            <span
-              title={primary.errorMessage}
-              className="min-w-0 flex-1 truncate text-[12px] text-rose-300"
-            >
-              {primary.errorMessage || '接口暂不可达'}
-            </span>
-          ) : (
-            <>
-              <div className="h-[5px] min-w-[36px] flex-1 overflow-hidden rounded-full bg-white/[0.12]">
-                <div
-                  className={`h-full rounded-full transition-[width] duration-300 ${tone.bar}`}
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
-              <span title={renderMetricText(primary)} className={`tabular-nums truncate text-[13px] font-semibold ${tone.text}`}>
-                {primary.unit === 'percent' ? formatPercent(primary.ratio) : renderMetricText(primary)}
-              </span>
-              {countdown && (
-                <span
-                  title={countdown}
-                  className="inline-flex shrink-0 items-center gap-1 text-[12px] text-[#94A3B8]"
-                >
-                  <History size={13} />
-                  {countdown.replace(' 后重置', '')}
-                </span>
-              )}
-            </>
-          )}
-        </div>
-
-        {/* 展开查看全部多条额度 / 预算规则 */}
-        {expanded && quotas.length > 1 && (
-          <div className="sx-reveal mt-2 max-h-[28vh] space-y-3 overflow-y-auto border-t border-white/[0.1] pt-2">
-            {quotas.map((q) => {
-              const qTone = quotaTone(q.status, q.ratio, q.warnThreshold, q.redThreshold);
-              const qPct = Math.max(0, Math.min(100, (q.ratio || 0) * 100));
-              const qCd = formatResetCountdown(q.resetAtMs);
-              return (
-                <div key={q.id} className="space-y-1 text-[12px]">
-                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate font-medium text-[#E2E8F0]">{q.name}</span>
-                      <span className="max-w-24 truncate rounded bg-white/[0.08] px-1.5 py-0.5 text-[11px] text-[#CBD5E1]">
-                        {q.scope === 'global' ? '全局' : q.scope}
-                      </span>
-                    </div>
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]">
-                      <span className={`font-medium ${qTone.text}`}>{renderMetricText(q)}</span>
-                      {qCd && <span className="text-[11px] text-[#94A3B8]">{qCd}</span>}
-                    </div>
-                  </div>
-                  {q.status !== 'error' && (
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.1]">
-                      <div
-                        className={`h-full rounded-full ${qTone.bar}`}
-                        style={{ width: `${qPct}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const index = Math.max(0, quotas.findIndex(q => q.id === selected));
+  const move = (n: number) => setSelected(quotas[(index + n + quotas.length) % quotas.length].id);
+  const render = (q: QuotaItemView, primary: boolean) => {
+    const stale = q.status === 'stale' || (q.resetAtMs || Infinity) <= now || (q.expiresAtMs || Infinity) <= now;
+    const measured = !stale && ['ok','warn','critical'].includes(q.status) && q.limit > 0;
+    const amount = (n: number) => q.unit === 'usd' ? formatQuotaAmount(n, q.unit, currency, exchangeRate, hideCost) : `${n}${units[q.unit] || ''}`;
+    const origin = q.accountId ? `${q.provider} · ${q.account}` : channels[q.providerKind] || q.providerKind;
+    const reset = q.resetAtMs ? new Date(q.resetAtMs).toLocaleString('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '未知';
+    const age = q.updatedAtMs ? `${Math.max(0, Math.floor((now - q.updatedAtMs) / 60000))} 分钟前` : '待刷新';
+    const ratio = q.providerKind === 'local_budget' ? q.ratio : 1 - q.ratio;
+    const color = !measured ? 'text-slate-300' : q.ratio >= (q.redThreshold || .95) ? 'text-rose-300' : q.ratio >= (q.warnThreshold || .8) ? 'text-amber-300' : 'text-emerald-300';
+    const metric = stale ? '已过期 · 待刷新' : q.status === 'error' ? q.errorMessage || '查询失败' :
+      q.status === 'remaining' ? `剩余 ${amount(q.remaining)}` : !measured ? '未知' :
+      q.accountId ? `剩余 ${amount(q.remaining)}` : q.providerKind === 'local_budget' ? `已用 ${amount(q.used)} / ${amount(q.limit)}` : `剩余 ${amount(q.remaining)} / ${amount(q.limit)}`;
+    return <div key={q.id} className="space-y-1 text-[12px]">
+      <div className="flex items-center justify-between gap-1">
+        <button type="button" className="flex min-w-0 items-center gap-1 text-sky-300" title={origin}
+          onClick={() => primary ? onOpenSettings() : setSelected(q.id)}>
+          <Gauge size={14} className="shrink-0"/><span className="truncate">{origin}</span>
+        </button>
+        {primary && <div className="sx-pager flex shrink-0 items-center">
+          {quotas.length > 1 && <>
+            <button type="button" aria-label="上一条额度" className={button} onClick={() => move(-1)}><ChevronLeft size={14}/></button>
+            <span className="text-[11px] tabular-nums text-slate-300">{index+1}/{quotas.length}</span>
+            <button type="button" aria-label="下一条额度" className={button} onClick={() => move(1)}><ChevronRight size={14}/></button>
+            <button type="button" className={button} aria-label={expanded ? '收起全部额度' : '展开全部额度'} aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}>{expanded ? <ChevronUp size={14}/> : <ChevronDown size={14}/>}</button>
+          </>}
+          {q.accountId ? <button type="button" className={button} title="管理订阅与刷新" aria-label="管理订阅与刷新" onClick={onOpenSettings}><Settings size={14}/></button> :
+            <button type="button" className={button} title="刷新余额与预算" aria-label="刷新额度" onClick={onRefresh}><RefreshCw size={14}/></button>}
+        </div>}
       </div>
-    </section>
-  );
+      <div className="flex flex-wrap items-center justify-between gap-x-1 text-slate-100">
+        <span className="min-w-0 break-words [overflow-wrap:anywhere]">{q.shared && <span className="mr-1 text-sky-300">共享</span>}{q.name}{q.models && ` · ${q.models}`}</span>
+        <strong className={`${color} break-words tabular-nums`}>{metric}</strong>
+      </div>
+      {measured && <div className="h-1 overflow-hidden rounded-full bg-white/10">
+        <div className={`h-full rounded-full bg-current ${color}`} style={{width:`${Math.max(0, Math.min(100, 100 * ratio))}%`}} />
+      </div>}
+      <div className="text-[11px] text-slate-400" title={q.updatedAtMs ? new Date(q.updatedAtMs).toLocaleString() : ''}>
+        {q.source || (q.status === 'error' ? '尝试' : '更新')} · {age} · 重置 {reset}
+      </div>
+    </div>;
+  };
+  return <section aria-label="订阅额度与预算" data-testid={quotas.length ? 'quota-strip' : undefined} className="sx-quota shrink-0 px-2.5 pt-2">
+    <div className="sx-glass-panel px-3 py-2">
+      {quotas.length ? render(quotas[index], true) : <div className="flex items-center justify-between text-[12px] text-slate-300">
+        <span>暂无额度或预算规则</span><button type="button" className={button} onClick={onOpenSettings}>去配置</button>
+      </div>}
+      {expanded && quotas.length > 1 && <div className="sx-reveal mt-2 max-h-[28vh] space-y-3 overflow-y-auto border-t border-white/10 pt-2">
+        {quotas.map((q,i) => i === index ? null : render(q, false))}
+      </div>}
+    </div>
+  </section>;
 }

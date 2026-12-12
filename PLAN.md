@@ -41,7 +41,7 @@ wails build -platform windows/amd64 -trimpath -webview2 error
 
 ## Windows 桌面验收
 
-选择没有真实日志、既有实例或外部额度规则的测试账户。程序采用单实例模式，启动时会注册用户级协议。已有实例可能接收第二次启动的参数。
+选择没有真实日志、既有实例或外部额度规则的测试账户。`--mock` 使用独立单实例标识并跳过协议注册，仍需隔离配置、用户目录与 Agent 日志目录。普通启动会注册用户级协议。已有同模式实例可能接收第二次启动的参数。
 
 ```powershell
 .\build\bin\sidexis.exe --mock

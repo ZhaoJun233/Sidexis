@@ -103,27 +103,28 @@ type QuotaRuleSummary struct {
 
 // ConfigSummary 汇总前端渲染和设置页所需的当前偏好配置
 type ConfigSummary struct {
-	Agents               []AgentSourceConfig `json:"agents"`
-	HiddenSessions       []HiddenSessionView `json:"hiddenSessions"`
-	WarnThreshold        float64             `json:"warnThreshold"`
-	RedThreshold         float64             `json:"redThreshold"`
-	ModelWindowOverrides map[string]int      `json:"modelWindowOverrides"`
-	CustomPricing        []ModelPricingRule  `json:"customPricing"`
-	Currency             string              `json:"currency"`
-	ExchangeRate         float64             `json:"exchangeRate"`
-	QuotaRules           []QuotaRuleSummary  `json:"quotaRules"`
-	QuotaPollIntervalSec int                 `json:"quotaPollIntervalSec"`
-	BackdropMode         string              `json:"backdropMode"`
-	Theme                string              `json:"theme"`
-	AlwaysOnTop          bool                `json:"alwaysOnTop"`
-	DND                  bool                `json:"dnd"`
-	PrivacyMode          bool                `json:"privacyMode"`
-	HideCost             bool                `json:"hideCost"`
-	Collapsed            bool                `json:"collapsed"`
-	DockEdge             string              `json:"dockEdge"`
-	Hotkey               string              `json:"hotkey"`
-	AutoStart            bool                `json:"autoStart"`
-	MockMode             bool                `json:"mockMode"`
+	Subscriptions        []SubscriptionAccount `json:"subscriptions,omitempty"`
+	Agents               []AgentSourceConfig   `json:"agents"`
+	HiddenSessions       []HiddenSessionView   `json:"hiddenSessions"`
+	WarnThreshold        float64               `json:"warnThreshold"`
+	RedThreshold         float64               `json:"redThreshold"`
+	ModelWindowOverrides map[string]int        `json:"modelWindowOverrides"`
+	CustomPricing        []ModelPricingRule    `json:"customPricing"`
+	Currency             string                `json:"currency"`
+	ExchangeRate         float64               `json:"exchangeRate"`
+	QuotaRules           []QuotaRuleSummary    `json:"quotaRules"`
+	QuotaPollIntervalSec int                   `json:"quotaPollIntervalSec"`
+	BackdropMode         string                `json:"backdropMode"`
+	Theme                string                `json:"theme"`
+	AlwaysOnTop          bool                  `json:"alwaysOnTop"`
+	DND                  bool                  `json:"dnd"`
+	PrivacyMode          bool                  `json:"privacyMode"`
+	HideCost             bool                  `json:"hideCost"`
+	Collapsed            bool                  `json:"collapsed"`
+	DockEdge             string                `json:"dockEdge"`
+	Hotkey               string                `json:"hotkey"`
+	AutoStart            bool                  `json:"autoStart"`
+	MockMode             bool                  `json:"mockMode"`
 }
 
 // SessionSummary 用于顶部多会话分组下拉列表及后台告警角标展示
@@ -234,8 +235,23 @@ const (
 	AlertQuotaCritical     AlertKind = "quota_critical"
 )
 
+// SubscriptionAccount 用本地随机标识区分同一平台的账号，不关联会话。
+type SubscriptionAccount struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Account  string `json:"account"`
+}
+
 // QuotaItemView 描述展示在额度条中的单条订阅额度或本地预算状态
 type QuotaItemView struct {
+	Revision      uint64  `json:"-"`
+	Provider      string  `json:"provider,omitempty"`
+	Account       string  `json:"account,omitempty"`
+	AccountID     string  `json:"accountId,omitempty"`
+	Source        string  `json:"source,omitempty"`
+	Models        string  `json:"models,omitempty"`
+	Shared        bool    `json:"shared,omitempty"`
+	ExpiresAtMs   int64   `json:"expiresAtMs,omitempty"`
 	ID            string  `json:"id"`
 	Name          string  `json:"name"`
 	Scope         string  `json:"scope"`
@@ -283,16 +299,16 @@ type RequestMetricView struct {
 
 // SpeedSummaryView 描述单个会话的速度概览指标
 type SpeedSummaryView struct {
-	RequestCount       int     `json:"requestCount"`
-	AvgTTFTMs          int64   `json:"avgTtftMs"`
-	P95TTFTMs          int64   `json:"p95TtftMs"`
-	AvgDurationMs      int64   `json:"avgDurationMs"`
-	AvgTokensPerSec    float64 `json:"avgTokensPerSec"`
-	LastTokensPerSec   float64 `json:"lastTokensPerSec"`
-	LastTokensApprox   bool    `json:"lastTokensApprox"`
-	LastTTFTMs         int64   `json:"lastTtftMs"`
-	LastTTFTApprox     bool    `json:"lastTtftApprox"`
-	LastTotalDuration  int64   `json:"lastTotalDurationMs"`
+	RequestCount      int     `json:"requestCount"`
+	AvgTTFTMs         int64   `json:"avgTtftMs"`
+	P95TTFTMs         int64   `json:"p95TtftMs"`
+	AvgDurationMs     int64   `json:"avgDurationMs"`
+	AvgTokensPerSec   float64 `json:"avgTokensPerSec"`
+	LastTokensPerSec  float64 `json:"lastTokensPerSec"`
+	LastTokensApprox  bool    `json:"lastTokensApprox"`
+	LastTTFTMs        int64   `json:"lastTtftMs"`
+	LastTTFTApprox    bool    `json:"lastTtftApprox"`
+	LastTotalDuration int64   `json:"lastTotalDurationMs"`
 }
 
 // QueryKPI 描述跨会话宽查询视图的顶部汇总 KPI

@@ -24,6 +24,10 @@ func main() {
 	// 支持通过 sidexis://session/<id> 冷启动并自动聚焦目标会话
 	initialSessionID, _ := win32.ExtractProtocolSessionIDFromArgs(os.Args[1:])
 	app := NewApp(*mockMode, initialSessionID)
+	instanceID := "sidexis-desktop-observer-v1"
+	if *mockMode {
+		instanceID += "-mock"
+	}
 
 	err := wails.Run(&options.App{
 		Title:             "Sidexis",
@@ -41,7 +45,7 @@ func main() {
 		OnStartup:  app.startup,
 		OnShutdown: app.shutdown,
 		SingleInstanceLock: &options.SingleInstanceLock{
-			UniqueId:               "sidexis-desktop-observer-v1",
+			UniqueId:               instanceID,
 			OnSecondInstanceLaunch: app.onSecondInstanceLaunch,
 		},
 		Windows: &windows.Options{

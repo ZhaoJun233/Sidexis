@@ -217,7 +217,7 @@ func (e *AlertEvaluator) ResetQuota(quotaID string) {
 
 // EvaluateQuota 判定单条额度/预算规则是否跨越预警（默认 80%）或红线（默认 95%），带周期重置与防抖冷却
 func (e *AlertEvaluator) EvaluateQuota(item domain.QuotaItemView, activeSessionID string, now time.Time) *domain.AlertEvent {
-	if item.ID == "" || item.Status == "error" || item.Status == "unknown" {
+	if item.ID == "" || (item.Status != "ok" && item.Status != "warn" && item.Status != "critical") || item.ResetAtMs > 0 && item.ResetAtMs <= now.UnixMilli() || item.ExpiresAtMs > 0 && item.ExpiresAtMs <= now.UnixMilli() {
 		return nil
 	}
 	warnT := item.WarnThreshold
