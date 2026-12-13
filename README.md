@@ -1,59 +1,57 @@
-<p align="center">
-  <img src="frontend/public/sidexis.png" width="80" alt="Sidexis 图标">
-</p>
+<p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
-<h1 align="center">Sidexis</h1>
+<h1 align="center"><img src="frontend/public/sidexis.png" width="32" alt=""> Sidexis</h1>
 
 <p align="center">
   <strong>Windows 11 上的 AI 编程会话侧边栏</strong><br>
-  在编辑器旁看 Claude Code 和 Codex CLI 的上下文余量、子任务进度和估算费用。
+  在编辑器旁查看 Claude Code 和 Codex CLI 的上下文余量、子任务进度和每次请求的耗时与估算费用。
 </p>
 
 <p align="center">
   <a href="https://github.com/ZhaoJun233/Sidexis/releases/download/v0.1.0/Sidexis-0.1.0-windows-amd64.zip"><strong>下载 v0.1.0 · Windows x64 便携版</strong></a> ·
-  <a href="https://github.com/ZhaoJun233/Sidexis/releases/download/v0.1.0/SHA256SUMS.txt">SHA256</a> ·
+  <a href="https://github.com/ZhaoJun233/Sidexis/releases/download/v0.1.0/SHA256SUMS.txt">SHA256SUMS.txt</a> ·
   <a href="https://github.com/ZhaoJun233/Sidexis/releases/latest">最新发布</a>
 </p>
 
 <p align="center">
   <a href="#第一次使用">第一次使用</a> ·
+  <a href="#订阅账号与额度">订阅账号与额度</a> ·
   <a href="#隐私与费用">隐私与费用</a> ·
   <a href="#从源码构建">从源码构建</a>
 </p>
 
 <p align="center">
-  <a href="docs/images/sidebar.png"><img src="docs/images/sidebar.png" width="288" alt="侧边栏中，搜索优化会话已用 43% 的上下文，回归测试正在运行"></a>
-  <a href="docs/images/requests.png"><img src="docs/images/requests.png" width="504" alt="宽查询视图中，今日 12 条请求按总耗时降序排列，展开首条查看 Token 构成"></a>
-  <br>
-  <sub>侧边栏与宽查询视图 · 实际界面使用模拟数据，点击图片查看大图</sub>
+  <a href="docs/images/session.gif"><img src="docs/images/session.gif" width="540" alt="从搜索优化会话打开宽查询视图，按总耗时排列今日请求，展开耗时 18.3 秒的请求查看 Token 构成，再返回侧边栏"></a><br>
+  <sub>实际界面录制，数据均为虚构。静态截图见<a href="docs/images/sidebar.png">会话侧边栏</a>和<a href="docs/images/requests.png">请求明细</a>。</sub>
 </p>
 
-## 在写代码时看进度
+侧边栏默认跟随活跃会话。要持续关注一个任务，在顶部选中会话并点击「锁定会话」。点击「子 Agent」下的任务名可筛选执行日志，选择「异常」可查看报错。
 
-- **同时开了几个终端？** Sidexis 默认跟随活跃会话。想一直看「搜索优化」，就在顶部选中它并锁定会话。图中已用 43% 的上下文，还剩约 11.4 万 Token。
-- **回归测试跑到哪了？** 点「子 Agent」里的任务名，执行日志会只显示相关记录。再选「异常」，就能集中查看报错。
-- **今天哪次请求最慢？** 展开「宽查询视图」，选「今日」，按总耗时降序排列。图中最慢的一次用了 18.3 秒，点开这一行可查看输入、输出和缓存用量。也可以切到「当前会话」或「近 7 天」。
+要找出今天最慢的请求，打开「宽查询视图」，选择「今日」，按总耗时降序排列。展开首行即可查看输入、输出和缓存用量。也可以只看「当前会话」或比较「近 7 天」的请求。
 
 ## 第一次使用
 
-需要 Windows 11 x64 和 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。在[发布页](https://github.com/ZhaoJun233/Sidexis/releases/tag/v0.1.0)下载便携 ZIP 和 `SHA256SUMS.txt`。本版程序未签名，Windows 可能提示未知发布者。用 PowerShell 在下载目录运行以下命令，确认输出与校验文件中的哈希一致后，解压并运行 `sidexis.exe`。
+需要 Windows 11 x64 和 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。[v0.1.0](docs/releases/v0.1.0.md) 未签名，Windows 可能提示未知发布者。下载上方的 ZIP 和校验文件，在下载目录打开 PowerShell，运行以下命令。
 
 ```powershell
 Get-FileHash .\Sidexis-0.1.0-windows-amd64.zip -Algorithm SHA256
 ```
 
-1. **选择数据源。** 默认启用 Claude Code。使用 Codex CLI 或其他工具时，打开设置，在「本机 Agent 自动发现」中点「重新扫描」，勾选可导入的来源，再点「导入已选」。
-2. **发一次新请求。** 在接入的工具中继续对话。等工具写入本地日志后，在侧边栏顶部选择会话，查看上下文和执行日志。
-3. **移动窗口。** 按住顶部六点把手或主窗口空白处自由拖动。按 `Alt+Shift+S` 折叠成胶囊，拖动胶囊可移动它，单击可展开。切换形态或重启时，窗口按上次拖动后的相对位置恢复。重新设置贴边方向会清除自由位置。
-4. **查看提醒。** 上下文触及红线或工具等待审批时，Sidexis 会显示随主题和背景变化的 Win32 通知。点击带会话的通知可回到对应会话。通知不调用 PowerShell。关闭窗口后程序仍驻留托盘，完全退出请在托盘菜单选择「退出 Sidexis」。
+确认哈希与 `SHA256SUMS.txt` 中对应的值一致后，解压并运行 `sidexis.exe`。
 
-**还在显示「等待 Agent 会话」？** 检查来源是否启用、目录是否可读、日志是否有新记录。隐私模式关闭时，也可手动添加配置根目录。例如，Codex CLI 默认选择 `.codex`，无需选到 `sessions`。部分工具只能被发现，不同工具记录的用量和子任务信息也有差异。详见[数据源与支持范围](DESIGN.md#数据源)。
+1. **接入工具。** 默认启用 Claude Code。使用 Codex CLI 等其他工具时，打开设置，在「本机 Agent 自动发现」中点击「重新扫描」，勾选来源并点击「导入已选」。
+2. **查看会话。** 在已接入的工具中发送一条消息。工具写入本地日志后，在侧边栏顶部选择会话。上下文达到红线或工具等待审批时，点击带会话的桌面通知可回到对应会话。
+3. **调整窗口。** 拖动顶部六点把手或窗口空白处即可移动。按 `Alt+Shift+S` 折叠成胶囊，拖动可移动，单击可展开。切换视图或重启后保留相对位置，重新设置贴边方向会清除该位置。
+4. **退出程序。** 关闭窗口后程序仍驻留托盘。要完全退出，请在托盘菜单选择「退出 Sidexis」。
+
+若仍显示「等待 Agent 会话」，检查来源是否启用、目录是否可读、日志是否有新记录。关闭隐私模式后也可手动添加配置根目录。Codex CLI 默认选择 `.codex`，无需进入 `sessions`。部分工具仅支持发现，各工具记录的用量和子任务信息也不同。详见[数据源与支持范围](DESIGN.md#数据源)。
 
 ## 订阅账号与额度
 
-在设置的「订阅账号」中点击「OpenAI / Codex 登录导入」，在官方浏览器页面选择账号并授权。请先安装官方 Codex CLI，确保 PATH 中的 `codex.exe` 可信。登录后会按账号分配随机别名，显示官方返回的套餐、窗口及积分。刷新时重新授权，选错账号不会覆盖原记录。可随时取消等待，5 分钟后超时。移除只删除本地记录。详见[平台支持和授权限制](DESIGN.md#订阅账号与额度池)。
+查看本地会话无需导入订阅。要显示套餐和剩余额度，请在隐私模式关闭时打开设置中的「订阅账号」。
 
-所有平台仍可选择「导入订阅账号」，按用量面板手动填写或选择[单账号 JSON 文件](DESIGN.md#订阅账号与额度池)。手动记录用不同别名区分，与登录记录分开。多个模型共用额度时，在同一个池中填写模型列表，侧边栏会标注「共享」。
+- **登录导入。** 默认仅支持 OpenAI / Codex，Kilo Code 登录默认关闭。先安装官方 Codex CLI，确认 `PATH` 中的 `codex.exe` 可信。点击「OpenAI / Codex 登录导入」，在浏览器的官方页面授权。账号使用随机别名，显示官方返回的套餐、额度窗口和积分。刷新需重新授权，选错账号不会覆盖原记录。可随时取消，等待 5 分钟后超时。移除本地记录不会撤销服务端授权。
+- **手动导入。** 所有支持的订阅平台都可通过「导入订阅账号」填写用量或选择[单账号 JSON 文件](DESIGN.md#订阅账号与额度池)。用不同别名区分账号，手动记录与登录记录分开。共用额度的模型填在同一池中，侧边栏会标注「共享」。
 
 订阅快照不会自动同步。采集满 15 分钟或到达重置时间后，侧边栏隐藏过期数值。手动刷新时请提供该账号所有额度池的新快照。重启后保留账号偏好和登录匹配摘要，需重新导入套餐和额度。第三方渠道余额和本地预算单独显示，Sidexis 不根据会话日志推断订阅账号或触发订阅额度提醒。
 
