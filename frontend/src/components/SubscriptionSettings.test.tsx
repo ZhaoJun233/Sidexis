@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { EMPTY_SNAPSHOT } from '../types/sidexis';
 import { SubscriptionSettings } from './SubscriptionSettings';
-import { QuotaStrip } from './QuotaStrip';
+import App from '../App';
 
 it('仅展示可用登录，绑定刷新目标并允许取消', async () => {
   const provider = 'OpenAI / Codex';
@@ -46,7 +46,7 @@ it('反重力账号单独刷新和移除', async () => {
 it('过期隐藏数值，未知与零独立显示', () => {
   const now = Date.now();
   const q = { id:'a', accountId:'x', provider:'Antigravity', account:'工作', name:'Gemini', shared:true, providerKind:'subscription', scope:'global', unit:'percent', ratio:1, used:100, remaining:0, limit:100, status:'ok', warnThreshold:.8, redThreshold:.95, updatedAtMs:now };
-  render(<QuotaStrip quotas={[q,{...q,id:'b',remaining:88,expiresAtMs:now-1},{...q,id:'c',status:'unknown'}]} currency="USD" hideCost={false} exchangeRate={7} onRefresh={vi.fn()} onOpenSettings={vi.fn()}/>);
+  render(<App initialSnapshot={{...EMPTY_SNAPSHOT, quotas:[q,{...q,id:'b',remaining:88,expiresAtMs:now-1},{...q,id:'c',status:'unknown'}]}}/>);
   fireEvent.click(screen.getByLabelText('展开全部额度'));
   const strip = screen.getByTestId('quota-strip');
   expect(strip).toHaveTextContent('共享');

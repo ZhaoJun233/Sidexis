@@ -58,3 +58,33 @@ func TestScenarioArchiveAndInterruption(t *testing.T) {
 		t.Fatal(seen)
 	}
 }
+
+func TestMockSubscriptions(t *testing.T) {
+	accounts := map[string]string{}
+	pools := map[string]string{}
+	for _, batch := range buildScenarioSteps(1) {
+		for _, ev := range batch {
+			q := ev.QuotaUpdate
+			if q == nil {
+				continue
+			}
+			if q.Scope != "mock" {
+				t.Fatal("退出演示后仍会保留额度", q)
+			}
+			if q.ProviderKind != "subscription" {
+				continue
+			}
+			if q.AccountID == "" || q.Account == "" || q.Provider == "" || q.ResetAtMs <= 0 || q.Remaining+q.Used != q.Limit {
+				t.Fatal(q)
+			}
+			if prev, ok := pools[q.ID]; ok && prev != q.AccountID {
+				t.Fatal("额度更新时账号发生变化", q)
+			}
+			pools[q.ID] = q.AccountID
+			accounts[q.AccountID] = q.Provider
+		}
+	}
+	if len(accounts) != 3 || len(pools) != 4 || accounts["demo01"] != accounts["demo02"] || accounts["demo03"] == accounts["demo01"] {
+		t.Fatal(accounts, pools)
+	}
+}

@@ -49,12 +49,12 @@ type SessionEvent struct {
 	Type       EventType `json:"type"`
 	Timestamp  time.Time `json:"timestamp"`
 
-	Meta       *SessionMetaPayload `json:"meta,omitempty"`
-	TokenUsage *TokenUsagePayload  `json:"tokenUsage,omitempty"`
-	CostState  *CostStatePayload   `json:"costState,omitempty"`
-	ToolCall   *ToolCallPayload    `json:"toolCall,omitempty"`
-	ToolResult *ToolResultPayload  `json:"toolResult,omitempty"`
-	Subagent   *SubagentPayload    `json:"subagent,omitempty"`
+	Meta          *SessionMetaPayload   `json:"meta,omitempty"`
+	TokenUsage    *TokenUsagePayload    `json:"tokenUsage,omitempty"`
+	CostState     *CostStatePayload     `json:"costState,omitempty"`
+	ToolCall      *ToolCallPayload      `json:"toolCall,omitempty"`
+	ToolResult    *ToolResultPayload    `json:"toolResult,omitempty"`
+	Subagent      *SubagentPayload      `json:"subagent,omitempty"`
 	Compact       *CompactPayload       `json:"compact,omitempty"`
 	Error         *ErrorPayload         `json:"error,omitempty"`
 	UserPrompt    *UserPromptPayload    `json:"userPrompt,omitempty"`
@@ -209,6 +209,11 @@ type RequestMetricPayload struct {
 
 // QuotaUpdatePayload 描述从被动原生日志或外部只读接口获取的额度快照更新
 type QuotaUpdatePayload struct {
+	AccountID     string  `json:"accountId,omitempty"`
+	Account       string  `json:"account,omitempty"`
+	Provider      string  `json:"provider,omitempty"`
+	Models        string  `json:"models,omitempty"`
+	Shared        bool    `json:"shared,omitempty"`
 	ID            string  `json:"id"`
 	Name          string  `json:"name"`
 	Scope         string  `json:"scope"`

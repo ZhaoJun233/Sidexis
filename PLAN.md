@@ -1,5 +1,7 @@
 # Sidexis 开发与验证清单
 
+简体中文 · [English](PLAN.en.md)
+
 [首次构建](README.md) · [架构与数据源](DESIGN.md)
 
 ## 准备工作
@@ -52,6 +54,7 @@ wails build -platform windows/amd64 -trimpath -webview2 error
 3. 切换会话，检查日志、子任务和宽查询视图。使用合成路径检查隐私模式，避免把真实日志带入截图或测试夹具。
 4. 触发会话提醒，核对 Win32 通知的主题、背景、点击定位和勿扰行为。检查通知期间没有启动 PowerShell 子进程。
 5. 关闭窗口，确认托盘仍可恢复应用。从托盘退出后，确认窗口消失且进程结束。
+6. 独立导入同一平台的两个模拟账号。用箭头快切账号，再从分组选池。检查剩余比例、重置时间和独立的余额与预算区。确认上下文细条显示占用，胶囊优先显示订阅余量，在额度过期后回退到上下文占用。
 
 ## 修改和提交前复核
 
@@ -64,11 +67,13 @@ wails build -platform windows/amd64 -trimpath -webview2 error
 
 用 `git status --short`、`git diff --cached --stat` 和 `git diff --cached --check` 核对候选文件。逐项检查差异、作者信息和待推送历史，排除个人目录、访问凭据、真实日志、配置备份和内部记录。保留构建所需图标和清单，生成的绑定、前端资源、可执行文件及分发包留在本地。
 
-## 发布 Windows x64 便携版
+## 发布 Windows x64 便携版与安装版
 
 [Windows CI](.github/workflows/windows.yml)在推送到 `main` 和提交 PR 时运行上述自动化检查，构建并试解压便携包。工作流只有仓库内容读取权限，不创建发布。
 
 1. 核对 `wails.json` 与 `frontend/package.json` 的版本，检查远端标签和发布记录。确认 `main` 的目标提交通过 CI。
 2. 从该提交全新检出并构建。构建前后用 `git rev-parse HEAD` 和 `git status --short` 核对提交及工作树。用 `go version -m` 核对架构和 `CGO_ENABLED=0`。检查签名和本机路径，ZIP 只收录 `sidexis.exe`。
 3. 生成 `SHA256SUMS.txt`。解压比对文件并在隔离环境中无参数启动，核对窗口和托盘退出。模拟回放仅用于独立验收。
-4. 在通过检查的提交上打标签。发布 ZIP、校验文件和中文说明后，核对远端标签、最新发布和 README 链接，重新下载并验证哈希。
+4. 将已核验的 ZIP 和主程序 SHA256 同步到[打包脚本](build/windows/build-setup.ps1)。运行 `pwsh -File build/windows/build-setup.ps1 -ReleaseZip .\dist\Sidexis-0.1.0-windows-amd64.zip`。可用 `-NsisZip` 指定缓存的 NSIS 3.13 压缩包，脚本在解压前校验 SHA256。
+5. 在断网沙盒选择含中文和空格的安装目录。核对首次安装的桌面、开始菜单和自启选项默认均未勾选，重装能识别原目录，卸载保留配置。比较安装后和 ZIP 内 `sidexis.exe` 的 SHA256。
+6. 确认标签与通过 CI 的提交一致。发布 ZIP、`SHA256SUMS.txt`、Setup 和对应的 `.sha256` 文件及中文说明。通过 `gh release download` 和公开下载链接分别回下载，检查附件清单、大小、哈希和校验文件内容。

@@ -166,9 +166,14 @@ func buildScenarioSteps(round int) [][]domain.SessionEvent {
 				Type:      domain.EventQuotaUpdate,
 				QuotaUpdate: &domain.QuotaUpdatePayload{
 					ID:            "mock:primary:5h",
-					Name:          "Mock 订阅 5h 窗口",
+					Name:          "5 小时",
+					Provider:      "OpenAI / Codex",
+					Account:       "工作",
+					AccountID:     "demo01",
+					Models:        "GPT-5、GPT-5 mini",
+					Shared:        true,
 					Scope:         "mock",
-					ProviderKind:  "native",
+					ProviderKind:  "subscription",
 					Unit:          "percent",
 					Used:          42,
 					Limit:         100,
@@ -181,6 +186,30 @@ func buildScenarioSteps(round int) [][]domain.SessionEvent {
 				},
 			},
 			{
+				ID: prefix + "quota-week", Source: "mock", SessionID: primaryID, Type: domain.EventQuotaUpdate,
+				QuotaUpdate: &domain.QuotaUpdatePayload{
+					ID: "mock:primary:week", ProviderKind: "subscription", Scope: "mock",
+					Provider: "OpenAI / Codex", Account: "工作", AccountID: "demo01", Name: "每周",
+					Unit: "percent", Used: 27, Limit: 100, Remaining: 73, Ratio: .27, ResetAtMs: 259200,
+				},
+			},
+			{
+				ID: prefix + "quota-personal", Source: "mock", SessionID: primaryID, Type: domain.EventQuotaUpdate,
+				QuotaUpdate: &domain.QuotaUpdatePayload{
+					ID: "mock:second:5h", ProviderKind: "subscription", Scope: "mock",
+					Provider: "OpenAI / Codex", Account: "个人", AccountID: "demo02", Name: "5 小时",
+					Unit: "percent", Used: 14, Limit: 100, Remaining: 86, Ratio: .14, ResetAtMs: 13500,
+				},
+			},
+			{
+				ID: prefix + "quota-team", Source: "mock", SessionID: primaryID, Type: domain.EventQuotaUpdate,
+				QuotaUpdate: &domain.QuotaUpdatePayload{
+					ID: "mock:team:week", ProviderKind: "subscription", Scope: "mock",
+					Provider: "Claude", Account: "团队", AccountID: "demo03", Name: "每周",
+					Unit: "percent", Used: 62, Limit: 100, Remaining: 38, Ratio: .62, ResetAtMs: 172800,
+				},
+			},
+			{
 				ID:        prefix + "quota-budget",
 				Source:    "mock",
 				SessionID: primaryID,
@@ -188,7 +217,7 @@ func buildScenarioSteps(round int) [][]domain.SessionEvent {
 				QuotaUpdate: &domain.QuotaUpdatePayload{
 					ID:            "mock:global:daily",
 					Name:          "全局日费用预算",
-					Scope:         "global",
+					Scope:         "mock",
 					ProviderKind:  "local_budget",
 					Unit:          "usd",
 					Used:          6.40,
@@ -435,9 +464,14 @@ func buildScenarioSteps(round int) [][]domain.SessionEvent {
 				Type:      domain.EventQuotaUpdate,
 				QuotaUpdate: &domain.QuotaUpdatePayload{
 					ID:            "mock:primary:5h",
-					Name:          "Mock 订阅 5h 窗口",
+					Name:          "5 小时",
+					Provider:      "OpenAI / Codex",
+					Account:       "工作",
+					AccountID:     "demo01",
+					Models:        "GPT-5、GPT-5 mini",
+					Shared:        true,
 					Scope:         "mock",
-					ProviderKind:  "native",
+					ProviderKind:  "subscription",
 					Unit:          "percent",
 					Used:          83,
 					Limit:         100,

@@ -256,6 +256,42 @@ describe('Sidexis 前端核心交互', () => {
     delete window.WailsInvoke;
   });
 
+  it('主卡按账号切换，选中池在折叠后延续，过期后胶囊明确回退上下文', () => {
+    const q = { id: 'pool1', providerKind: 'subscription', accountId: 'a', account: '工作', provider: 'Claude',
+      source: '用户导入', name: '每周', scope: 'global', unit: 'percent', used: 43, remaining: 57, limit: 100,
+      ratio: .43, warnThreshold: .8, redThreshold: .95, status: 'ok', updatedAtMs: Date.now() };
+    const weekly = { ...q, id: 'pool2', name: '每月', remaining: 28, used: 72, ratio: .72 };
+    const snapshot = buildRichSnapshot({ quotas: [q, weekly, { ...q, id: 'pool3', accountId: 'b', account: '个人' }] });
+    const { rerender } = render(<App initialSnapshot={snapshot}/>);
+    expect(screen.getByText('1/2 账号')).toBeVisible();
+    fireEvent.click(screen.getByTitle('下一个账号'));
+    expect(screen.getByText('Claude · 个人')).toBeVisible();
+    fireEvent.click(screen.getByLabelText('展开全部额度'));
+    fireEvent.click(screen.getByText('每月'));
+    expect(screen.getByRole('progressbar', {name: '订阅剩余'})).toHaveAttribute('aria-valuenow', '28');
+    const collapsed = { ...snapshot, config: { ...snapshot.config, collapsed: true } };
+    rerender(<App initialSnapshot={collapsed}/>);
+    expect(screen.getByTestId('pill-percent')).toHaveTextContent('28%');
+    rerender(<App initialSnapshot={{...collapsed, quotas: [q, {...weekly, resetAtMs: Date.now() - 1}]}}/>);
+    expect(screen.getByTestId('collapsed-pill')).toHaveTextContent('上下文');
+    expect(screen.getByTestId('pill-percent')).toHaveTextContent('84%');
+    rerender(<App initialSnapshot={{...snapshot, quotas: [q]}}/>);
+    expect(screen.getByRole('progressbar', {name: '订阅剩余'})).toHaveAttribute('aria-valuenow', '57');
+  });
+
+  it('仅有第三方余额时提示导入，无会话胶囊不显示余额百分比', () => {
+    const snapshot = {...EMPTY_SNAPSHOT, quotas: [{ id: 'api', providerKind: 'new_api', name: '独立余额',
+      unit: 'usd', scope: 'global', used: 8, remaining: 92, limit: 100, ratio: .08, status: 'ok',
+      warnThreshold: .8, redThreshold: .95, updatedAtMs: Date.now() }]};
+    const {rerender} = render(<App initialSnapshot={snapshot}/>);
+    expect(screen.getByText('尚未导入订阅')).toBeVisible();
+    expect(screen.queryByRole('progressbar', {name: '订阅剩余'})).toBeNull();
+    fireEvent.click(screen.getByLabelText('展开全部额度'));
+    expect(screen.getByText(/第三方余额 · New API/)).toBeVisible();
+    rerender(<App initialSnapshot={{ ...snapshot, config: {...snapshot.config, collapsed: true} }}/>);
+    expect(screen.getByTestId('pill-percent')).toHaveTextContent('--');
+  });
+
   it('折叠胶囊态展示核心 4 信号且点击触发恢复展开', () => {
     const collapsedSnap = buildRichSnapshot({
       config: { ...EMPTY_SNAPSHOT.config, collapsed: true, dnd: true },
@@ -338,9 +374,12 @@ describe('Sidexis 前端核心交互', () => {
       quotas: [
         {
           id: 'q-main',
+          accountId: 'codex-demo',
+          provider: 'OpenAI / Codex',
+          account: '工作',
           name: 'Codex 5h 额度',
           scope: 'mock',
-          providerKind: 'native',
+          providerKind: 'subscription',
           unit: 'percent',
           used: 82,
           limit: 100,

@@ -2,26 +2,25 @@ import { Bell, BellOff, GripHorizontal } from 'lucide-react';
 import { useWindowDrag } from '../hooks/useWindowDrag';
 import type { AppSnapshot } from '../types/sidexis';
 import { formatPercent, getContextLevelStyles } from '../utils/format';
+import { quotaState, type useQuotaSelection } from '../utils/quota';
 
 interface CollapsedPillProps {
+  selection: ReturnType<typeof useQuotaSelection>;
   snapshot: AppSnapshot;
   onExpand: () => void;
 }
 
-// 极简毛玻璃胶囊折叠态（40px × 150px）：竖向水位灯柱、预警刻度、活跃子 Agent 徽章与勿扰状态点
-export function CollapsedPill({ snapshot, onExpand }: CollapsedPillProps) {
+// 无法计算有效余量时明确标示上下文，避免把第三方余额当作订阅。
+export function CollapsedPill({ snapshot, selection, onExpand }: CollapsedPillProps) {
   const session = snapshot.activeSession;
   const drag = useWindowDrag(true);
-  const ratio = session?.context.ratio ?? 0;
+  const { current, now } = selection;
+  const quota = current && quotaState(current, now);
+  const remaining = quota?.ratio ?? null;
+  const ratio = remaining ?? session?.context.ratio ?? 0;
+  const metric = remaining !== null ? `${current.source} · ${current.provider} · ${current.account} · ${current.name} 剩余 ${formatPercent(remaining)}`
+    : `${quota?.expired ? '订阅已过期' : '无可用订阅比例'}${session ? ` · 上下文占用 ${formatPercent(ratio)}` : ''}`;
   const level = session?.context.level ?? 'green';
-  const warnBottomPct = Math.max(
-    8,
-    Math.min(92, Math.round((session?.context.warnThreshold ?? 0.65) * 100)),
-  );
-  const redBottomPct = Math.max(
-    warnBottomPct + 4,
-    Math.min(96, Math.round((session?.context.redThreshold ?? 0.8) * 100)),
-  );
   const styles = getContextLevelStyles(level);
   const fillPct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
 
@@ -49,7 +48,7 @@ export function CollapsedPill({ snapshot, onExpand }: CollapsedPillProps) {
       type="button"
       data-testid="collapsed-pill"
       aria-label="展开 Sidexis 侧边栏"
-      title={`拖动移动，点击展开 Sidexis（${snapshot.config.hotkey}）`}
+      title={`${metric}\n拖动移动，点击展开 Sidexis（${snapshot.config.hotkey}）`}
       onClick={onExpand}
       data-backdrop={snapshot.config.backdropMode}
       data-theme={snapshot.config.theme ?? 'dark'}
@@ -62,32 +61,22 @@ export function CollapsedPill({ snapshot, onExpand }: CollapsedPillProps) {
       <div
         className="flex min-h-0 w-full flex-1 flex-col items-center justify-between px-1.5 pt-0.5 pb-2"
       >
-        {/* 信号 1：带黄/红线微刻度的竖向 Token 上下文水位条 + 百分比 */}
-        <div className="flex flex-col items-center gap-1">
+        <div className={`flex flex-col items-center gap-1 ${remaining !== null ? quota.tone : session ? styles.text : 'text-slate-300'}`}>
+          <span className="whitespace-nowrap text-[10px] leading-none">{remaining !== null ? '余量' : session ? '上下文' : '暂无'}</span>
           <div
-            className={`sx-pillar relative flex h-[55px] w-[9px] flex-col justify-end overflow-hidden rounded-full ${styles.track}`}
+            className="sx-pillar relative flex h-[42px] w-[9px] flex-col justify-end overflow-hidden rounded-full bg-white/10"
           >
             <div
               data-testid="pill-vertical-bar"
-              className={`w-full rounded-full transition-[height] duration-300 ease-out ${styles.bar}`}
+              className="w-full rounded-full bg-current transition-[height] duration-300 ease-out"
               style={{ height: `${fillPct}%` }}
-            />
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute right-0 left-0 h-px bg-amber-300/80"
-              style={{ bottom: `${warnBottomPct}%` }}
-            />
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute right-0 left-0 h-px bg-rose-300/90"
-              style={{ bottom: `${redBottomPct}%` }}
             />
           </div>
           <span
             data-testid="pill-percent"
-            className={`tabular-nums text-[13px] font-semibold leading-none ${styles.text}`}
+            className="tabular-nums text-[12px] font-semibold leading-none"
           >
-            {formatPercent(ratio)}
+            {remaining === null && !session ? '--' : formatPercent(ratio)}
           </span>
         </div>
 

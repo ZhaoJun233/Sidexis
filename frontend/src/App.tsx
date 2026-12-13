@@ -12,6 +12,7 @@ import { TopBar } from './components/TopBar';
 import { WideQueryPanel } from './components/WideQueryPanel';
 import { useSidexisState } from './hooks/useSidexisState';
 import { useWindowDrag } from './hooks/useWindowDrag';
+import { useQuotaSelection } from './utils/quota';
 import type { AppSnapshot, CurrencyCode } from './types/sidexis';
 
 interface AppProps {
@@ -21,9 +22,10 @@ interface AppProps {
 
 const MAX_TREND_POINTS = 24;
 
-// Sidexis 根视图：毛玻璃半透明外框，协调圆盘占用比例、多图统计台、子 Agent 层级与可折叠精简日志区
+// 额度选择独立于会话，在主窗口与胶囊之间共享。
 export default function App({ initialSnapshot }: AppProps) {
   const { snapshot, actions } = useSidexisState(initialSnapshot);
+  const selection = useQuotaSelection(snapshot.quotas ?? []);
   const drag = useWindowDrag();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
@@ -64,6 +66,7 @@ export default function App({ initialSnapshot }: AppProps) {
   if (snapshot.config.collapsed) {
     return (
       <CollapsedPill
+        selection={selection}
         snapshot={snapshot}
         onExpand={() => {
           void actions.toggleCollapsed();
@@ -75,7 +78,9 @@ export default function App({ initialSnapshot }: AppProps) {
   const wideMode = Boolean(snapshot.wideMode);
   const currency = (snapshot.config.currency || 'USD') as CurrencyCode;
   const exchangeRate = snapshot.config.exchangeRate || 7.2;
-  const quotas = snapshot.quotas || [];
+  const quotaStrip = <QuotaStrip selection={selection} currency={currency} exchangeRate={exchangeRate}
+    hideCost={snapshot.config.hideCost} privacyMode={snapshot.config.privacyMode}
+    onRefresh={() => void actions.refreshQuotas()} onOpenSettings={() => setSettingsOpen(true)} />;
   const hiddenSessionIds = (snapshot.config.hiddenSessions || []).map((hs) => hs.sessionId);
 
   const handleToggleCurrency = () => {
@@ -142,14 +147,7 @@ export default function App({ initialSnapshot }: AppProps) {
         />
       ) : wideMode ? (
         <main className="sx-workspace sx-wide">
-          <QuotaStrip
-            quotas={quotas}
-            currency={currency}
-            exchangeRate={exchangeRate}
-            hideCost={snapshot.config.hideCost}
-            onRefresh={() => void actions.refreshQuotas()}
-            onOpenSettings={() => setSettingsOpen(true)}
-          />
+          {quotaStrip}
           <WideQueryPanel
             activeSessionRequests={activeSession?.requests || []}
             hiddenSessionIds={hiddenSessionIds}
@@ -164,6 +162,7 @@ export default function App({ initialSnapshot }: AppProps) {
         </main>
       ) : activeSession ? (
         <main className="sx-workspace">
+          {quotaStrip}
           <ContextMeter
             session={activeSession}
             hideCost={snapshot.config.hideCost}
@@ -174,15 +173,6 @@ export default function App({ initialSnapshot }: AppProps) {
               void actions.setSessionWindowOverride(sid, tokens)
             }
             onOpenPath={(p) => void actions.openPathInExplorer(activeSession.id, p)}
-          />
-
-          <QuotaStrip
-            quotas={quotas}
-            currency={currency}
-            exchangeRate={exchangeRate}
-            hideCost={snapshot.config.hideCost}
-            onRefresh={() => void actions.refreshQuotas()}
-            onOpenSettings={() => setSettingsOpen(true)}
           />
 
           <AnalyticsDeck session={activeSession} trendPoints={trendPoints} />
@@ -214,10 +204,8 @@ export default function App({ initialSnapshot }: AppProps) {
         </main>
       ) : (
         /* 无活跃会话空态：清晰说明只读监听状态并提供一键 Mock 演示回放入口 */
-        <main className="flex min-h-0 flex-1 flex-col">
-          <QuotaStrip quotas={quotas} currency={currency} exchangeRate={exchangeRate}
-            hideCost={snapshot.config.hideCost} onRefresh={() => void actions.refreshQuotas()}
-            onOpenSettings={() => setSettingsOpen(true)} />
+        <main className="sx-workspace">
+          {quotaStrip}
           <div className="flex flex-1 flex-col items-center justify-center gap-3.5 px-6 text-center">
           <img src="/sidexis.png" alt="Sidexis" width="54" height="54" draggable={false} />
           <div className="space-y-1.5">

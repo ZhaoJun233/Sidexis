@@ -1384,6 +1384,12 @@ func (h *Hub) applyQuotaUpdate(ev domain.SessionEvent, ts, now time.Time) {
 		scope = ev.Source
 	}
 	item := domain.QuotaItemView{
+		AccountID:     q.AccountID,
+		Account:       q.Account,
+		Provider:      q.Provider,
+		Source:        "模拟数据",
+		Models:        q.Models,
+		Shared:        q.Shared,
 		ID:            q.ID,
 		Name:          q.Name,
 		Scope:         scope,
