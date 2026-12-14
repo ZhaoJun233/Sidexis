@@ -56,7 +56,7 @@ Import and refresh each account separately, even for the same provider. Use the 
 
 The slim bar below shows how much context the active session has used. The collapsed pill shows [remaining quota](docs/images/quota.png) first. If the selected pool expires or has no usable percentage, it shows [context usage](docs/images/context.png) or 暂无 if there is no active session.
 
-- **Sign in.** The default build supports sign-in only for OpenAI / Codex. Kilo Code sign-in is disabled by default. Install the official Codex CLI and verify that you trust the `codex.exe` on your `PATH`. Click OpenAI / Codex 登录导入 and authorize the account on the official page in your browser. Sidexis assigns a random alias and shows the plan, quota windows and credits the provider returns. Refreshing requires authorization again. Choosing the wrong account leaves the original record intact. You can cancel at any time. Sign-in times out after five minutes. Removing a local record leaves the provider's authorization in place.
+- **Sign in.** Current `main` builds support sign-in for OpenAI / Codex and Kilo Code (`v0.1.0` releases include OpenAI / Codex only). For OpenAI / Codex, install the official Codex CLI and verify that you trust the `codex.exe` on your `PATH`. For Kilo Code, Sidexis uses OAuth 2.1 PKCE backed by self-hosted static client metadata on GitHub Pages (`https://zhaojun233.github.io/Sidexis/kilo-oauth-client.json`). Click 登录导入 for the provider and authorize on its official page in your browser. Sidexis assigns a random alias and shows the plan, quota windows or credits returned. Refreshing requires authorization again. Choosing the wrong account leaves the original record intact. You can cancel at any time. Sign-in times out after five minutes. Removing a local record leaves the provider's authorization in place.
 - **Import manually.** For any supported subscription provider, click 导入订阅账号 to enter usage figures or load a [single-account JSON file](DESIGN.en.md#subscriptions-and-quota-pools). Give each account a distinct alias. Manual records stay separate from sign-in records. List models that draw on the same quota in one pool. The sidebar marks it as shared (共享).
 
 Subscription snapshots do not sync automatically. The sidebar hides values 15 minutes after collection or at the reset time, whichever comes first. A manual refresh must include all pools for that account. Account preferences and sign-in matching hashes survive restarts. Import the plan and quotas again after restarting. Third-party balances and local budgets appear separately. Sidexis does not use session logs to identify subscription accounts or trigger subscription quota alerts.
@@ -69,6 +69,8 @@ Sidexis reads local session logs without controlling agents, modifying hooks or 
 - **Local settings.** `%APPDATA%\Sidexis\config.json` stores preferences, source paths, session aliases, subscription providers, account aliases, local identifiers, matching hashes and quota rules. Keep this file, backups and real logs private. Normal startup registers the `sidexis://` protocol for the current user. Launch at sign-in is off by default.
 - **Costs.** Estimates use logged usage and pricing rules. A missing price may appear as `--`. Check the provider's bill for actual charges.
 - **Third-party balances and local budgets.** Both start with no rules. Local budgets use logged usage. External quota rules send GET requests to your chosen services and may include credentials. Use trusted endpoints and dedicated read-only credentials for each service. Prefer environment variables and keep keys out of URLs.
+- **Config sync (standard WebDAV).** Available in Settings via standard RFC 4918 WebDAV (`PROPFIND`, `MKCOL`, `PUT`, `GET`). Syncs only whitelisted non-sensitive preferences (theme, thresholds, currency/exchange rate, custom pricing, model window overrides and credential-free quota templates). Remote endpoints require HTTPS (loopback HTTP is allowed locally) and block cross-origin redirects. Optional credentials are stored via environment variable references or Windows DPAPI encryption, never echoed to the UI or written into sync bundles. Pulling merges strictly by whitelist without overwriting local paths, API secrets, subscription summaries or session aliases. Privacy mode hides connection details and disables all sync actions.
+- **Local rules awareness (read-only).** Checks only whether common `AGENTS.md` / `CLAUDE.md` files exist in your global directory or active session workspace without reading file contents or writing to disk. Privacy mode hides filenames and keeps only match counts.
 
 > **Use a separate Windows test account for public demos.** `./sidexis.exe --mock` adds a simulated replay while enabled real sources continue to run.
 
@@ -86,6 +88,12 @@ pnpm build
 Pop-Location
 wails build
 .\build\bin\sidexis.exe
+```
+
+To build the Windows x64 production binary with self-hosted Kilo Code OAuth metadata injected (defaults to this repository's GitHub Pages URL; override with `-KiloClientID` or disable with `-DisableKiloOAuth`, or generate and validate custom static metadata with `go run ./cmd/kilo-metadata`):
+
+```powershell
+pwsh -NoProfile -File build/windows/build-app.ps1
 ```
 
 [main.go](main.go) embeds `frontend/dist`. On a fresh checkout, build the frontend before running Go checks. Run `wails dev` at the repository root for desktop development. `pnpm dev` in `frontend` starts only the frontend server.

@@ -1,13 +1,14 @@
 ﻿#requires -Version 7.0
 <#
 .SYNOPSIS
-    构建 Windows x64 生产程序，支持按需通过构建期 ldflags 注入个人托管的 Kilo Code OAuth 元数据 URL。
+    构建 Windows x64 生产程序，默认通过构建期 ldflags 注入个人自托管的 Kilo Code OAuth 静态客户端元数据 URL。
 .DESCRIPTION
-    默认不传 -KiloClientID 时与标准构建完全一致（Kilo 登录入口保持关闭）。
-    需要启用时，请传入已部署在个人 HTTPS 站点或 GitHub Pages 上的静态客户端元数据 JSON URL。
+    默认注入 https://zhaojun233.github.io/Sidexis/kilo-oauth-client.json。
+    可通过 -KiloClientID 覆盖为其他个人 HTTPS 静态元数据 URL，或使用 -DisableKiloOAuth / -KiloClientID '' 关闭 Kilo Code 登录入口。
 #>
 param(
-    [string]$KiloClientID = '',
+    [string]$KiloClientID = 'https://zhaojun233.github.io/Sidexis/kilo-oauth-client.json',
+    [switch]$DisableKiloOAuth,
     [switch]$SkipFrontend
 )
 
@@ -24,8 +25,8 @@ try {
         $buildArgs += '-s'
     }
 
-    if ($KiloClientID.Trim() -ne '') {
-        $trimmed = $KiloClientID.Trim()
+    $trimmed = if ($DisableKiloOAuth) { '' } else { $KiloClientID.Trim() }
+    if ($trimmed -ne '') {
         $uri = $null
         if (-not [Uri]::TryCreate($trimmed, [UriKind]::Absolute, [ref]$uri) -or
             $uri.Scheme -ne 'https' -or
@@ -41,7 +42,7 @@ try {
         $buildArgs += @('-ldflags', $ldflags)
         Write-Host "已启用构建期 Kilo OAuth 客户端元数据注入: $trimmed"
     } else {
-        Write-Host '未指定 KiloClientID，使用默认配置构建（Kilo 登录入口保持关闭）。'
+        Write-Host '未指定 KiloClientID，使用默认关闭配置构建（Kilo 登录入口保持关闭）。'
     }
 
     & wails @buildArgs

@@ -56,7 +56,7 @@ Get-FileHash .\Sidexis-0.1.0-windows-amd64-Setup.exe -Algorithm SHA256
 
 侧边栏下方的细条显示当前会话的上下文占用。折叠后，胶囊优先显示[订阅余量](docs/images/quota.png)。若所选额度已过期或无法计算比例，胶囊改为显示[上下文占用](docs/images/context.png)。此时若也没有会话，则显示「暂无」。
 
-- **登录导入。** 默认仅支持 OpenAI / Codex，Kilo Code 登录默认关闭。先安装官方 Codex CLI，确认 `PATH` 中的 `codex.exe` 可信。点击「OpenAI / Codex 登录导入」，在浏览器的官方页面授权。账号使用随机别名，显示官方返回的套餐、额度窗口和积分。刷新需重新授权，选错账号不会覆盖原记录。可随时取消，等待 5 分钟后超时。移除本地记录不会撤销服务端授权。
+- **登录导入。** 当前主分支构建支持 OpenAI / Codex 与 Kilo Code 登录导入（`v0.1.0` 发行包仅内置 OpenAI / Codex）。OpenAI / Codex 需先安装官方 Codex CLI 并确认 `PATH` 中的 `codex.exe` 可信；Kilo Code 使用基于 GitHub Pages 自托管静态元数据（`https://zhaojun233.github.io/Sidexis/kilo-oauth-client.json`）的 OAuth 2.1 PKCE 只读授权。点击对应平台的「登录导入」，在浏览器官方页面授权后，账号使用随机别名显示返回的套餐、额度窗口或可用积分。刷新需重新授权，选错账号不会覆盖原记录。可随时取消，等待 5 分钟后超时。移除本地记录不会撤销服务端授权。
 - **手动导入。** 所有支持的订阅平台都可通过「导入订阅账号」填写用量或选择[单账号 JSON 文件](DESIGN.md#订阅账号与额度池)。用不同别名区分账号，手动记录与登录记录分开。共用额度的模型填在同一池中，侧边栏会标注「共享」。
 
 订阅快照不会自动同步。采集满 15 分钟或到达重置时间后，侧边栏隐藏过期数值。手动刷新时请提供该账号所有额度池的新快照。重启后保留账号偏好和登录匹配摘要，需重新导入套餐和额度。第三方渠道余额和本地预算单独显示，Sidexis 不根据会话日志推断订阅账号或触发订阅额度提醒。
@@ -69,6 +69,8 @@ Sidexis 只读本地会话日志，不控制 Agent 进程，不修改 Hook，也
 - **本机配置**保存在 `%APPDATA%\Sidexis\config.json`，包含偏好、数据源路径、会话别名、订阅平台与账号别名、本地标识和额度规则。请勿分享配置、备份或真实日志。普通启动会注册当前用户的 `sidexis://` 协议，开机自启默认关闭。
 - **费用**按日志用量和价格规则估算。缺少价格时可能显示 `--`，实际扣费以服务商账单为准。
 - **第三方余额与本地预算**规则默认留空。本地预算按日志计算。启用外部额度规则后，Sidexis 会向指定服务发送 GET 请求，可能携带配置的凭据。请仅使用可信端点和渠道专用的只读凭据，优先引用环境变量，避免把密钥写入 URL。
+- **配置同步（通用 WebDAV）**在设置页按需启用，采用标准 RFC 4918 WebDAV（`PROPFIND` / `MKCOL` / `PUT` / `GET`）仅按白名单同步非敏感偏好（主题、阈值、币种汇率、自定义单价、模型窗口覆盖与无凭据额度模板）。远端强制 HTTPS（仅本机回环允许 HTTP）并禁止跨源重定向；可选认证凭据通过环境变量或 Windows DPAPI 加密保存，绝不回显明文或写入同步包；导入合并绝不覆盖本机路径、API 凭据、订阅登录摘要与会话别名。开启隐私模式后将自动隐藏连接信息并禁用全部同步操作。
+- **本地规则文件感知（只读）**仅检查全局目录与当前会话工作区下常见 `AGENTS.md` / `CLAUDE.md` 文件是否存在，不读取正文、不写盘；开启隐私模式后仅保留命中数量，隐藏具体文件名与目录线索。
 
 > **公开演示请使用独立的 Windows 测试账户。** `./sidexis.exe --mock` 会额外启动模拟回放，已启用的真实数据源仍会同时运行。
 
@@ -86,6 +88,12 @@ pnpm build
 Pop-Location
 wails build
 .\build\bin\sidexis.exe
+```
+
+如需构建包含自托管 Kilo Code OAuth 元数据注入的 Windows x64 生产程序，可使用打包脚本（默认注入本仓库 GitHub Pages 元数据地址，支持通过 `-KiloClientID` 覆盖或 `-DisableKiloOAuth` 关闭；也可使用 `go run ./cmd/kilo-metadata` 生成并校验自定义静态元数据 JSON）：
+
+```powershell
+pwsh -NoProfile -File build/windows/build-app.ps1
 ```
 
 [main.go](main.go) 会嵌入 `frontend/dist`。全新检出后先构建前端，再执行 Go 检查。开发联调在根目录运行 `wails dev`，单独运行 `pnpm dev` 只会启动前端服务。

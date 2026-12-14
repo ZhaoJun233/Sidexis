@@ -43,14 +43,12 @@ jobs:
           CGO_ENABLED: '1'
         run: go test -race -count=1 ./...
       - name: 构建 Windows x64 生产程序
+        env:
+          KILO_CLIENT_ID: ${{ vars.SIDEXIS_KILO_CLIENT_ID || 'https://zhaojun233.github.io/Sidexis/kilo-oauth-client.json' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
-          wails build -platform windows/amd64 -trimpath -webview2 error
-          $info = go version -m build/bin/sidexis.exe
-          if (-not ($info -match 'CGO_ENABLED=0') -or -not ($info -match 'GOARCH=amd64')) {
-            throw '生产程序的构建参数不符'
-          }
+          pwsh -NoProfile -File build/windows/build-app.ps1 -KiloClientID $env:KILO_CLIENT_ID -SkipFrontend
       - name: 打包并验证便携 ZIP
         run: |
           $exe = 'build/bin/sidexis.exe'
