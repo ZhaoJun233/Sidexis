@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   EMPTY_SNAPSHOT,
+  type AgentRulesView,
   type AppSnapshot,
   type ConfigPatch,
   type DiscoveredAgentView,
   type DockEdge,
   type QueryRange,
   type QueryResult,
+  type WebDAVSyncPatch,
+  type WebDAVSyncResult,
 } from '../types/sidexis';
 
 // 声明 Wails v2 在 WebView2 中注入的全局桥接对象，确保脱离桌面运行时单测也能安全降级
@@ -41,6 +44,10 @@ interface WailsAppBridge {
   HideSession?: (sessionID: string) => Promise<void>;
   RestoreHiddenSession?: (sessionID: string) => Promise<void>;
   RestoreAllHiddenSessions?: () => Promise<void>;
+  RefreshAgentRules?: () => Promise<AgentRulesView>;
+  TestWebDAVSync?: (draft: WebDAVSyncPatch) => Promise<WebDAVSyncResult>;
+  PushWebDAVSync?: () => Promise<WebDAVSyncResult>;
+  PullWebDAVSync?: () => Promise<WebDAVSyncResult>;
 }
 
 interface WailsRuntimeBridge {
@@ -85,6 +92,12 @@ export interface SidexisActions {
   hideSession: (sessionId: string) => Promise<string | null>;
   restoreHiddenSession: (sessionId: string) => Promise<string | null>;
   restoreAllHiddenSessions: () => Promise<string | null>;
+  refreshAgentRules: () => Promise<AgentRulesView | null>;
+  testWebDAVSync: (
+    draft: WebDAVSyncPatch,
+  ) => Promise<{ result?: WebDAVSyncResult; error?: string }>;
+  pushWebDAVSync: () => Promise<{ result?: WebDAVSyncResult; error?: string }>;
+  pullWebDAVSync: () => Promise<{ result?: WebDAVSyncResult; error?: string }>;
 }
 
 function getBridge(): WailsAppBridge | undefined {
@@ -300,6 +313,65 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
     }
   }, []);
 
+  const refreshAgentRules = useCallback(async (): Promise<AgentRulesView | null> => {
+    try {
+      const view = await getBridge()?.RefreshAgentRules?.();
+      return view ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const testWebDAVSync = useCallback(
+    async (
+      draft: WebDAVSyncPatch,
+    ): Promise<{ result?: WebDAVSyncResult; error?: string }> => {
+      const bridge = getBridge();
+      if (!bridge?.TestWebDAVSync) {
+        return { error: '当前非桌面运行环境，无法测试 WebDAV 连接' };
+      }
+      try {
+        const result = await bridge.TestWebDAVSync(draft);
+        return { result };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const pushWebDAVSync = useCallback(
+    async (): Promise<{ result?: WebDAVSyncResult; error?: string }> => {
+      const bridge = getBridge();
+      if (!bridge?.PushWebDAVSync) {
+        return { error: '当前非桌面运行环境，无法上传配置' };
+      }
+      try {
+        const result = await bridge.PushWebDAVSync();
+        return { result };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const pullWebDAVSync = useCallback(
+    async (): Promise<{ result?: WebDAVSyncResult; error?: string }> => {
+      const bridge = getBridge();
+      if (!bridge?.PullWebDAVSync) {
+        return { error: '当前非桌面运行环境，无法拉取配置' };
+      }
+      try {
+        const result = await bridge.PullWebDAVSync();
+        return { result };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
   return {
     snapshot,
     actions: {
@@ -328,6 +400,10 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
       hideSession,
       restoreHiddenSession,
       restoreAllHiddenSessions,
+      refreshAgentRules,
+      testWebDAVSync,
+      pushWebDAVSync,
+      pullWebDAVSync,
     },
   };
 }

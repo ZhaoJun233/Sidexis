@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { FolderOpen, Layers, SlidersHorizontal } from 'lucide-react';
-import type { CurrencyCode, SessionView } from '../types/sidexis';
+import type { AgentRulesView, CurrencyCode, SessionView } from '../types/sidexis';
+import { RulesBadgeButton, RulesDetailCard } from './RulesBadge';
 import {
   formatCostWithCurrency,
   formatPercent,
@@ -11,12 +12,15 @@ import {
 
 interface ContextMeterProps {
   session: SessionView;
+  rules?: AgentRulesView | null;
+  privacyMode?: boolean;
   hideCost: boolean;
   currency?: CurrencyCode | string;
   exchangeRate?: number;
   onToggleCurrency?: () => void;
   onSetWindowOverride: (sessionId: string, tokens: number) => void;
   onOpenPath: (target: 'log' | 'project') => void;
+  onRefreshRules?: () => void;
 }
 
 const WINDOW_PRESETS = [
@@ -28,14 +32,18 @@ const WINDOW_PRESETS = [
 
 export function ContextMeter({
   session,
+  rules,
+  privacyMode = false,
   hideCost,
   currency = 'USD',
   exchangeRate = 7.2,
   onToggleCurrency,
   onSetWindowOverride,
   onOpenPath,
+  onRefreshRules,
 }: ContextMeterProps) {
   const [overrideOpen, setOverrideOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const { context } = session;
   const styles = getContextLevelStyles(context.level);
   const clampedPct = Math.max(0, Math.min(100, context.ratio * 100));
@@ -52,6 +60,11 @@ export function ContextMeter({
             <div className="flex items-center gap-1">
               <span>上下文</span>
               <span title={session.model || '未知模型'} className="flex-1 truncate text-slate-300">· {shortModelName(session.model)}</span>
+              <RulesBadgeButton
+                rules={rules}
+                expanded={rulesOpen}
+                onToggle={() => setRulesOpen((v) => !v)}
+              />
               <button type="button" title="手动覆盖当前会话上下文窗口" aria-label="调整当前会话窗口"
                 aria-expanded={overrideOpen} onClick={() => setOverrideOpen(!overrideOpen)}
                 className={`sx-mini ${context.windowOverride || overrideOpen ? 'text-sky-300' : ''}`}>
@@ -81,6 +94,13 @@ export function ContextMeter({
               <span title={`红线预警 ${formatPercent(context.redThreshold)}`} className="absolute inset-y-0 w-px bg-rose-300" style={{ left: `${context.redThreshold * 100}%` }} />
             </div>
         </div>
+        {rulesOpen && rules && (rules.workspaceCount > 0 || rules.globalCount > 0) && (
+          <RulesDetailCard
+            rules={rules}
+            privacyMode={privacyMode}
+            onRefresh={onRefreshRules}
+          />
+        )}
         {overrideOpen && (
           <div className="sx-reveal mt-3 flex items-center justify-between gap-1 text-[12px]">
             窗口上限

@@ -37,9 +37,10 @@ type Options struct {
 	SubagentArchiveAfter time.Duration
 	SubagentAlertMinDur  time.Duration
 	ErrorCooldown        time.Duration
-	OnSnapshot           func(domain.AppSnapshot)
-	AlertsOut            chan<- domain.AlertEvent
-	OnSessionUnhidden    func(sessionID string)
+	OnSnapshot             func(domain.AppSnapshot)
+	AlertsOut              chan<- domain.AlertEvent
+	OnSessionUnhidden      func(sessionID string)
+	OnActiveProjectChanged func(projectPath string)
 }
 
 type tokenBucket struct {
@@ -164,6 +165,8 @@ const (
 	cmdRestoreHiddenSession
 	cmdRestoreAllHidden
 	cmdSetDiscoverySummary
+	cmdSetRules
+	cmdActiveProjectPath
 )
 
 type sessionInfoReply struct {
@@ -186,6 +189,7 @@ type hubCommand struct {
 	wideMode         bool
 	externalQuotas   []domain.QuotaItemView
 	discoverySummary domain.DiscoverySummary
+	rules            *domain.AgentRulesView
 	replySnapshot    chan domain.AppSnapshot
 	replyRequests    chan []domain.RequestMetricView
 	replySessionInfo chan sessionInfoReply
@@ -202,16 +206,19 @@ type Hub struct {
 	eventsCh          chan domain.SessionEvent
 	cmdCh             chan hubCommand
 	alerts            *AlertEvaluator
-	onSnapshot        func(domain.AppSnapshot)
-	alertsOut         chan<- domain.AlertEvent
-	onSessionUnhidden func(sessionID string)
+	onSnapshot             func(domain.AppSnapshot)
+	alertsOut              chan<- domain.AlertEvent
+	onSessionUnhidden      func(sessionID string)
+	onActiveProjectChanged func(projectPath string)
 
 	// 以下字段严格仅由 Run() 所在单写者 goroutine 读写
-	cfg              config.Config
-	mockActive       bool
-	wideMode         bool
-	discoverySummary domain.DiscoverySummary
-	mockAliases      map[string]string
+	cfg                     config.Config
+	mockActive              bool
+	wideMode                bool
+	discoverySummary        domain.DiscoverySummary
+	rules                   *domain.AgentRulesView
+	lastNotifiedProjectPath string
+	mockAliases             map[string]string
 	mockHidden       map[string]config.HiddenSessionRecord
 	sessions         map[string]*sessionRecord
 	nativeQuotas     map[string]domain.QuotaItemView
@@ -272,10 +279,11 @@ func New(opts Options) *Hub {
 		eventsCh:          make(chan domain.SessionEvent, 512),
 		cmdCh:             make(chan hubCommand, 64),
 		alerts:            eval,
-		onSnapshot:        opts.OnSnapshot,
-		alertsOut:         opts.AlertsOut,
-		onSessionUnhidden: opts.OnSessionUnhidden,
-		cfg:               cfg,
+		onSnapshot:             opts.OnSnapshot,
+		alertsOut:              opts.AlertsOut,
+		onSessionUnhidden:      opts.OnSessionUnhidden,
+		onActiveProjectChanged: opts.OnActiveProjectChanged,
+		cfg:                    cfg,
 		mockAliases:       make(map[string]string),
 		mockHidden:        make(map[string]config.HiddenSessionRecord),
 		sessions:          make(map[string]*sessionRecord),
@@ -471,6 +479,28 @@ func (h *Hub) RestoreAllHiddenSessions(ctx context.Context) {
 // SetDiscoverySummary 更新本机静默自动探测摘要并同步推送至前端快照
 func (h *Hub) SetDiscoverySummary(ctx context.Context, summary domain.DiscoverySummary) {
 	h.sendSync(ctx, hubCommand{kind: cmdSetDiscoverySummary, discoverySummary: summary})
+}
+
+// SetRules 更新本地通用 Agent 规则文件只读探测结果并同步推送至前端快照
+func (h *Hub) SetRules(ctx context.Context, view domain.AgentRulesView) {
+	cloned := cloneAgentRulesView(&view)
+	h.sendSync(ctx, hubCommand{kind: cmdSetRules, rules: cloned})
+}
+
+// ActiveProjectPath 经 channel 获取当前聚焦会话的真实未脱敏项目目录（用于本地只读规则探测）
+func (h *Hub) ActiveProjectPath(ctx context.Context) string {
+	reply := make(chan string, 1)
+	select {
+	case h.cmdCh <- hubCommand{kind: cmdActiveProjectPath, replyPath: reply}:
+	case <-ctx.Done():
+		return ""
+	}
+	select {
+	case p := <-reply:
+		return p
+	case <-ctx.Done():
+		return ""
+	}
 }
 
 func (h *Hub) sendSync(ctx context.Context, cmd hubCommand) {
@@ -723,6 +753,19 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		h.dirty = true
 		h.emitSnapshot()
 		close(cmd.replyDone)
+
+	case cmdSetRules:
+		h.rules = cloneAgentRulesView(cmd.rules)
+		h.dirty = true
+		h.emitSnapshot()
+		close(cmd.replyDone)
+
+	case cmdActiveProjectPath:
+		var path string
+		if sess := h.sessions[h.activeSessionID]; sess != nil && !h.isSessionHidden(sess.id) {
+			path = sess.projectPath
+		}
+		cmd.replyPath <- path
 	}
 }
 
@@ -1537,9 +1580,17 @@ func (h *Hub) buildSnapshot(now time.Time) domain.AppSnapshot {
 	})
 
 	var activeView *domain.SessionView
+	curProjectPath := ""
 	if sess, ok := h.sessions[h.activeSessionID]; ok && !h.isSessionHidden(sess.id) {
 		v := h.buildSessionView(sess, now)
 		activeView = &v
+		curProjectPath = sess.projectPath
+	}
+	if curProjectPath != h.lastNotifiedProjectPath {
+		h.lastNotifiedProjectPath = curProjectPath
+		if h.onActiveProjectChanged != nil {
+			h.onActiveProjectChanged(curProjectPath)
+		}
 	}
 
 	quotas := h.buildQuotaList(now)
@@ -1556,6 +1607,7 @@ func (h *Hub) buildSnapshot(now time.Time) domain.AppSnapshot {
 		ActiveSession:    activeView,
 		Quotas:           quotas,
 		DiscoverySummary: h.discoverySummary,
+		Rules:            cloneAgentRulesView(h.rules),
 		Config:           cfgSummary,
 	}
 
@@ -2091,6 +2143,20 @@ var _ = maps.Copy[map[string]int, map[string]int]
 
 func (h *Hub) FocusProtocolSession(ctx context.Context, id string) {
 	h.sendSync(ctx, hubCommand{kind: cmdProtocolSession, sessionID: id})
+}
+
+func cloneAgentRulesView(src *domain.AgentRulesView) *domain.AgentRulesView {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.GlobalFiles) > 0 {
+		cp.GlobalFiles = append([]string(nil), src.GlobalFiles...)
+	}
+	if len(src.WorkspaceFiles) > 0 {
+		cp.WorkspaceFiles = append([]string(nil), src.WorkspaceFiles...)
+	}
+	return &cp
 }
 
 func (h *Hub) SessionPath(ctx context.Context, id, target string) string {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/ZhaoJun233/sidexis/internal/notify"
 	"github.com/ZhaoJun233/sidexis/internal/query"
 	"github.com/ZhaoJun233/sidexis/internal/quota"
+	"github.com/ZhaoJun233/sidexis/internal/rules"
 	"github.com/ZhaoJun233/sidexis/internal/win32"
 	"github.com/wailsapp/wails/v2/pkg/options"
 )
@@ -105,6 +107,11 @@ type App struct {
 	configMu         sync.Mutex
 	loginCancel      context.CancelFunc
 	loginFn          subscriptionLogin
+	syncBusy         bool
+	syncHTTPClient   *http.Client
+	envLookup        func(string) string
+	protectSecret    func(string) (string, error)
+	unprotectSecret  func(string) (string, error)
 	closing          bool
 	pillDragMu       sync.Mutex
 	rebind           func(string) error
@@ -129,10 +136,12 @@ type App struct {
 	trayHost *win32.TrayHost
 	alertsCh chan domain.AlertEvent
 	unhideCh chan string
+	rulesCh  chan string
 	wideMode bool
 
 	// 本机静默自动探测只读缓存（始终保留未脱敏真实路径，供按 CandidateID 安全导入）
 	discoveryOpts   discovery.ScanOptions
+	rulesOpts       rules.DetectOptions
 	discoveredCache []domain.DiscoveredAgentView
 	discoveredAtMs  int64
 
@@ -196,7 +205,9 @@ func (a *App) startup(ctx context.Context) {
 	// 启动分级告警通道、非阻塞续聊复活回写通道与单所有权 State Hub
 	a.alertsCh = make(chan domain.AlertEvent, 64)
 	a.unhideCh = make(chan string, 32)
+	a.rulesCh = make(chan string, 1)
 	unhideCh := a.unhideCh
+	rulesCh := a.rulesCh
 	a.hub = hub.New(hub.Options{
 		InitialConfig: cfg,
 		OnSnapshot:    a.emitSnapshot,
@@ -205,6 +216,21 @@ func (a *App) startup(ctx context.Context) {
 			select {
 			case unhideCh <- sid:
 			default:
+			}
+		},
+		OnActiveProjectChanged: func(projectPath string) {
+			// 非阻塞覆盖投递最新项目目录，避免阻塞 Hub 单写者循环
+			select {
+			case rulesCh <- projectPath:
+			default:
+				select {
+				case <-rulesCh:
+				default:
+				}
+				select {
+				case rulesCh <- projectPath:
+				default:
+				}
 			}
 		},
 	})
@@ -318,6 +344,13 @@ func (a *App) startup(ctx context.Context) {
 	go func() {
 		defer a.wg.Done()
 		a.refreshDiscoveryCache(runCtx)
+	}()
+
+	// 4.6 启动通用 Agent 规则文件纯只读感知后台协程（启动即检一次，后续随活跃会话工作区变更自动更新）
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.runRulesLoop(runCtx, rulesCh)
 	}()
 
 	// 5. 若通过 --mock 或用户配置启用模拟模式，启动确定性 Mock 回放器
@@ -1015,6 +1048,16 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 			}
 		}
 		patch.QuotaRules = &encryptedRules
+	}
+
+	a.mu.Lock()
+	prevPrivacy := a.cfg.PrivacyMode
+	a.mu.Unlock()
+	if err := a.prepareWebDAVSyncPatch(&patch, prevPrivacy); err != nil {
+		a.mu.Lock()
+		summary := a.cfg.BridgeSummary()
+		a.mu.Unlock()
+		return summary, err
 	}
 
 	a.mu.Lock()

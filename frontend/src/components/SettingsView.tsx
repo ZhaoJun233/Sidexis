@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {
   AgentDiscoveryStatus,
+  AgentRulesView,
   AgentSourceConfig,
   AgentSourceKind,
   BackdropMode,
@@ -29,14 +30,19 @@ import type {
   QuotaRuleKind,
   QuotaRulePatch,
   QuotaRuleSummary,
+  WebDAVSyncPatch,
+  WebDAVSyncResult,
 } from '../types/sidexis';
 import { agentTypes } from '../types/sidexis';
+import { RulesDetailCard } from './RulesBadge';
 import { SubscriptionSettings } from './SubscriptionSettings';
+import { WebDAVSyncSettings } from './WebDAVSyncSettings';
 import { formatTime } from '../utils/format';
 
 interface SettingsViewProps {
   mockActive?: boolean;
   config: ConfigSummary;
+  rules?: AgentRulesView | null;
   onUpdateConfig: (patch: ConfigPatch) => Promise<string | null>;
   onScanLocalAgents: () => Promise<DiscoveredAgentView[]>;
   onImportDiscoveredAgents: (candidateIds: string[]) => Promise<string | null>;
@@ -44,6 +50,12 @@ interface SettingsViewProps {
   onRemoveAgent: (agentId: string) => Promise<string | null>;
   onRestoreHiddenSession: (sessionId: string) => Promise<string | null>;
   onRestoreAllHiddenSessions: () => Promise<string | null>;
+  onRefreshRules?: () => void;
+  onTestWebDAVSync?: (
+    draft: WebDAVSyncPatch,
+  ) => Promise<{ result?: WebDAVSyncResult; error?: string }>;
+  onPushWebDAVSync?: () => Promise<{ result?: WebDAVSyncResult; error?: string }>;
+  onPullWebDAVSync?: () => Promise<{ result?: WebDAVSyncResult; error?: string }>;
   onClose: () => void;
 }
 
@@ -89,6 +101,7 @@ export function SettingsView(props: SettingsViewProps) {
 function SettingsSession({
   mockActive,
   config,
+  rules,
   onUpdateConfig,
   onScanLocalAgents,
   onImportDiscoveredAgents,
@@ -96,6 +109,10 @@ function SettingsSession({
   onRemoveAgent,
   onRestoreHiddenSession,
   onRestoreAllHiddenSessions,
+  onRefreshRules,
+  onTestWebDAVSync,
+  onPushWebDAVSync,
+  onPullWebDAVSync,
   onClose,
 }: SettingsViewProps) {
   const [warnPct, setWarnPct] = useState(String(Math.round(config.warnThreshold * 100)));
@@ -176,6 +193,20 @@ function SettingsSession({
     void runDiscoveryScan();
     return () => { scanVersion.current++; };
   }, [config.privacyMode, runDiscoveryScan]);
+
+  // 远端配置拉取合并或其他窗口操作更新偏好后，同步刷新输入框显示值
+  useEffect(() => {
+    setWarnPct(String(Math.round(config.warnThreshold * 100)));
+  }, [config.warnThreshold]);
+  useEffect(() => {
+    setRedPct(String(Math.round(config.redThreshold * 100)));
+  }, [config.redThreshold]);
+  useEffect(() => {
+    setHotkey(config.hotkey);
+  }, [config.hotkey]);
+  useEffect(() => {
+    setExchangeRateText(String(config.exchangeRate || 7.2));
+  }, [config.exchangeRate]);
 
   const supportedDiscovered = useMemo(
     () => discovered.filter((it) => it.status !== 'unsupported'),
@@ -1467,6 +1498,43 @@ function SettingsSession({
             </div>
           </div>
           </fieldset>
+        </SettingGroup>
+
+        {/* 通用标准 WebDAV 非敏感偏好配置同步 */}
+        <SettingGroup title="配置同步（通用 WebDAV）">
+          <WebDAVSyncSettings
+            syncConfig={config.webdavSync}
+            privacyMode={config.privacyMode}
+            onUpdateConfig={onUpdateConfig}
+            onTestWebDAVSync={onTestWebDAVSync}
+            onPushWebDAVSync={onPushWebDAVSync}
+            onPullWebDAVSync={onPullWebDAVSync}
+          />
+        </SettingGroup>
+
+        {/* 本地常见 Agent 规则文件纯只读感知（不读取正文、不写盘、不调用外部命令） */}
+        <SettingGroup title="本地规则文件感知（只读）">
+          {rules ? (
+            <RulesDetailCard
+              rules={rules}
+              privacyMode={config.privacyMode}
+              onRefresh={onRefreshRules}
+            />
+          ) : (
+            <div className="flex items-center justify-between gap-2 text-[12px] text-[#94A3B8]">
+              <span>尚未检测到 AGENTS.md / CLAUDE.md</span>
+              {onRefreshRules && (
+                <button
+                  type="button"
+                  onClick={onRefreshRules}
+                  className="inline-flex items-center gap-1 rounded-md border border-white/[0.14] bg-white/[0.06] px-2 py-1 text-[11.5px] text-[#E2E8F0] hover:bg-white/[0.12]"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  重新检测
+                </button>
+              )}
+            </div>
+          )}
         </SettingGroup>
       </div>
     </section>

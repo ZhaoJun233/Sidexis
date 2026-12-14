@@ -26,8 +26,7 @@ const scope = "kilo-gateway:profile.read"
 const callback = "http://127.0.0.1:48737/kilo/callback"
 
 func kiloEnabled() bool {
-	u, err := url.Parse(kiloClientID)
-	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == "" && u.RawQuery == "" && u.Path != ""
+	return ValidateKiloClientID(kiloClientID) == nil
 }
 
 func loginKilo(ctx context.Context, id string, open func(string) error, transport http.RoundTripper) (config.LoginResult, error) {

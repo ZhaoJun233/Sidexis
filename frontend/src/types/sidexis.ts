@@ -53,6 +53,14 @@ export interface DiscoverySummary {
   scannedAtMs: number;
 }
 
+export interface AgentRulesView {
+  globalCount: number;
+  workspaceCount: number;
+  globalFiles?: string[];
+  workspaceFiles?: string[];
+  checkedAtMs?: number;
+}
+
 export interface DiscoveredAgentView {
   candidateId: string;
   kind: string;
@@ -138,6 +146,37 @@ export interface QuotaRulePatch {
   redThreshold: number;
 }
 
+export interface WebDAVSyncSummary {
+  endpoint?: string;
+  remotePath?: string;
+  username?: string;
+  secretEnv?: string;
+  hasPassword: boolean;
+  lastSyncAtMs?: number;
+  lastSyncAction?: 'push' | 'pull' | string;
+}
+
+export interface WebDAVSyncPatch {
+  endpoint: string;
+  remotePath?: string;
+  username?: string;
+  secretEnv?: string;
+  plainPassword?: string;
+  clearPassword?: boolean;
+}
+
+export interface WebDAVSyncResult {
+  action: 'test' | 'push' | 'pull' | string;
+  remotePath?: string;
+  syncedAtMs?: number;
+  strippedSecrets?: number;
+  skippedUnsafeItems?: number;
+  mergedQuotaCount?: number;
+  mergedPricingCount?: number;
+  mergedWindowCount?: number;
+  message: string;
+}
+
 export interface ConfigSummary {
   subscriptions?: { id: string; provider: string; account: string; linked?: boolean; plan?: string }[];
   agents: AgentSourceConfig[];
@@ -150,6 +189,7 @@ export interface ConfigSummary {
   exchangeRate?: number;
   quotaRules?: QuotaRuleSummary[];
   quotaPollIntervalSec?: number;
+  webdavSync?: WebDAVSyncSummary;
   backdropMode: BackdropMode | string;
   theme?: Theme;
   alwaysOnTop: boolean;
@@ -176,6 +216,7 @@ export interface ConfigPatch {
   exchangeRate?: number;
   quotaRules?: QuotaRulePatch[];
   quotaPollIntervalSec?: number;
+  webdavSync?: WebDAVSyncPatch;
   backdropMode?: BackdropMode;
   theme?: Theme;
   alwaysOnTop?: boolean;
@@ -375,6 +416,7 @@ export interface AppSnapshot {
   activeSession: SessionView | null;
   quotas?: QuotaItemView[];
   discoverySummary?: DiscoverySummary;
+  rules?: AgentRulesView | null;
   config: ConfigSummary;
 }
 
@@ -403,6 +445,9 @@ export const EMPTY_SNAPSHOT: AppSnapshot = {
     exchangeRate: 7.2,
     quotaRules: [],
     quotaPollIntervalSec: 300,
+    webdavSync: {
+      hasPassword: false,
+    },
     backdropMode: 'acrylic',
     theme: 'dark',
     alwaysOnTop: true,

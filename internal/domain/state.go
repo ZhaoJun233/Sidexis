@@ -13,7 +13,17 @@ type AppSnapshot struct {
 	ActiveSession    *SessionView     `json:"activeSession"`
 	Quotas           []QuotaItemView  `json:"quotas"`
 	DiscoverySummary DiscoverySummary `json:"discoverySummary"`
+	Rules            *AgentRulesView  `json:"rules,omitempty"`
 	Config           ConfigSummary    `json:"config"`
+}
+
+// AgentRulesView 描述全局目录与当前会话工作区中常见 Agent 规则文件的纯只读识别结果
+type AgentRulesView struct {
+	GlobalCount    int      `json:"globalCount"`
+	WorkspaceCount int      `json:"workspaceCount"`
+	GlobalFiles    []string `json:"globalFiles,omitempty"`
+	WorkspaceFiles []string `json:"workspaceFiles,omitempty"`
+	CheckedAtMs    int64    `json:"checkedAtMs,omitempty"`
 }
 
 // DiscoverySummary 汇总本机静默自动探测结果，驱动顶栏设置图标柔和角标
@@ -101,6 +111,30 @@ type QuotaRuleSummary struct {
 	RedThreshold  float64 `json:"redThreshold"`
 }
 
+// WebDAVSyncSummary 是推送给前端的通用 WebDAV 配置同步摘要，严禁包含明文或 DPAPI 密文密码
+type WebDAVSyncSummary struct {
+	Endpoint       string `json:"endpoint,omitempty"`
+	RemotePath     string `json:"remotePath,omitempty"`
+	Username       string `json:"username,omitempty"`
+	SecretEnv      string `json:"secretEnv,omitempty"`
+	HasPassword    bool   `json:"hasPassword"`
+	LastSyncAtMs   int64  `json:"lastSyncAtMs,omitempty"`
+	LastSyncAction string `json:"lastSyncAction,omitempty"`
+}
+
+// WebDAVSyncResult 描述单次通用 WebDAV 测试连接、上传或拉取合并的非敏感反馈摘要
+type WebDAVSyncResult struct {
+	Action             string `json:"action"`
+	RemotePath         string `json:"remotePath,omitempty"`
+	SyncedAtMs         int64  `json:"syncedAtMs,omitempty"`
+	StrippedSecrets    int    `json:"strippedSecrets,omitempty"`
+	SkippedUnsafeItems int    `json:"skippedUnsafeItems,omitempty"`
+	MergedQuotaCount   int    `json:"mergedQuotaCount,omitempty"`
+	MergedPricingCount int    `json:"mergedPricingCount,omitempty"`
+	MergedWindowCount  int    `json:"mergedWindowCount,omitempty"`
+	Message            string `json:"message"`
+}
+
 // ConfigSummary 汇总前端渲染和设置页所需的当前偏好配置
 type ConfigSummary struct {
 	Subscriptions        []SubscriptionAccount `json:"subscriptions,omitempty"`
@@ -114,6 +148,7 @@ type ConfigSummary struct {
 	ExchangeRate         float64               `json:"exchangeRate"`
 	QuotaRules           []QuotaRuleSummary    `json:"quotaRules"`
 	QuotaPollIntervalSec int                   `json:"quotaPollIntervalSec"`
+	WebDAVSync           WebDAVSyncSummary     `json:"webdavSync"`
 	BackdropMode         string                `json:"backdropMode"`
 	Theme                string                `json:"theme"`
 	AlwaysOnTop          bool                  `json:"alwaysOnTop"`

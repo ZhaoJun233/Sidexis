@@ -76,6 +76,29 @@ const (
 	MaxHiddenSessions = 200
 )
 
+// WebDAVSyncConfig 保存通用标准 WebDAV 配置同步的本机连接设置（仅存本机 config.json，永不写入脱敏同步包）
+type WebDAVSyncConfig struct {
+	Endpoint          string `json:"endpoint,omitempty"`
+	RemotePath        string `json:"remotePath,omitempty"`
+	Username          string `json:"username,omitempty"`
+	SecretEnv         string `json:"secretEnv,omitempty"`
+	EncryptedPassword string `json:"encryptedPassword,omitempty"`
+	LastETag          string `json:"lastEtag,omitempty"`
+	LastSyncAtMs      int64  `json:"lastSyncAtMs,omitempty"`
+	LastSyncAction    string `json:"lastSyncAction,omitempty"`
+}
+
+// WebDAVSyncPatch 是前端提交的通用 WebDAV 同步配置更新载荷；PlainPassword 仅在入站时经 DPAPI 加密，绝不落盘明文
+type WebDAVSyncPatch struct {
+	Endpoint          string  `json:"endpoint"`
+	RemotePath        string  `json:"remotePath,omitempty"`
+	Username          string  `json:"username,omitempty"`
+	SecretEnv         string  `json:"secretEnv,omitempty"`
+	PlainPassword     *string `json:"plainPassword,omitempty"`
+	ClearPassword     bool    `json:"clearPassword,omitempty"`
+	EncryptedPassword string  `json:"-"`
+}
+
 // HiddenSessionRecord 记录被用户从实时列表隐藏的会话元信息（纯只读，绝不删原日志）
 type HiddenSessionRecord struct {
 	HiddenAtMs int64  `json:"hiddenAtMs"`
@@ -145,6 +168,7 @@ type Config struct {
 	ExchangeRate         float64                        `json:"exchangeRate"`
 	QuotaRules           []QuotaRuleRecord              `json:"quotaRules"`
 	QuotaPollIntervalSec int                            `json:"quotaPollIntervalSec"`
+	WebDAVSync           WebDAVSyncConfig               `json:"webdavSync,omitempty"`
 	BackdropMode         string                         `json:"backdropMode"`
 	Theme                string                         `json:"theme"`
 	AlwaysOnTop          bool                           `json:"alwaysOnTop"`
@@ -188,6 +212,7 @@ type Patch struct {
 	ExchangeRate         *float64                    `json:"exchangeRate,omitempty"`
 	QuotaRules           *[]QuotaRulePatch           `json:"quotaRules,omitempty"`
 	QuotaPollIntervalSec *int                        `json:"quotaPollIntervalSec,omitempty"`
+	WebDAVSync           *WebDAVSyncPatch            `json:"webdavSync,omitempty"`
 	BackdropMode         *string                     `json:"backdropMode,omitempty"`
 	Theme                *string                     `json:"theme,omitempty"`
 	AlwaysOnTop          *bool                       `json:"alwaysOnTop,omitempty"`
@@ -451,6 +476,35 @@ func (c Config) ApplyPatch(p Patch) Config {
 	}
 	if p.QuotaPollIntervalSec != nil {
 		next.QuotaPollIntervalSec = *p.QuotaPollIntervalSec
+	}
+	if p.WebDAVSync != nil && !private && !maskedWebDAVSync(*p.WebDAVSync) {
+		ws := *p.WebDAVSync
+		endpoint := strings.TrimSpace(ws.Endpoint)
+		remotePath := strings.TrimSpace(ws.RemotePath)
+		username := strings.TrimSpace(ws.Username)
+		secretEnv := strings.TrimSpace(ws.SecretEnv)
+		enc := strings.TrimSpace(ws.EncryptedPassword)
+		if ws.ClearPassword || endpoint == "" || secretEnv != "" {
+			enc = ""
+		} else if enc == "" {
+			// 仅当端点、用户名与认证方式未变更时沿用既有 DPAPI 密文，防止凭据被带入新目标
+			if c.WebDAVSync.Endpoint == endpoint && c.WebDAVSync.Username == username && c.WebDAVSync.SecretEnv == "" {
+				enc = c.WebDAVSync.EncryptedPassword
+			}
+		}
+		updatedSync := WebDAVSyncConfig{
+			Endpoint:          endpoint,
+			RemotePath:        remotePath,
+			Username:          username,
+			SecretEnv:         secretEnv,
+			EncryptedPassword: enc,
+		}
+		if endpoint != "" && c.WebDAVSync.Endpoint == endpoint && c.WebDAVSync.RemotePath == remotePath {
+			updatedSync.LastETag = c.WebDAVSync.LastETag
+			updatedSync.LastSyncAtMs = c.WebDAVSync.LastSyncAtMs
+			updatedSync.LastSyncAction = c.WebDAVSync.LastSyncAction
+		}
+		next.WebDAVSync = updatedSync
 	}
 	if p.Theme != nil {
 		next.Theme = strings.ToLower(strings.TrimSpace(*p.Theme))
@@ -865,6 +919,23 @@ func (c *Config) Normalize() {
 		normHidden = trimmed
 	}
 	c.HiddenSessions = normHidden
+
+	// 归一化通用 WebDAV 配置同步字段，环境变量与 DPAPI 密文互斥
+	c.WebDAVSync.Endpoint = strings.TrimSpace(c.WebDAVSync.Endpoint)
+	c.WebDAVSync.RemotePath = strings.TrimSpace(c.WebDAVSync.RemotePath)
+	c.WebDAVSync.Username = strings.TrimSpace(c.WebDAVSync.Username)
+	c.WebDAVSync.SecretEnv = strings.TrimSpace(c.WebDAVSync.SecretEnv)
+	c.WebDAVSync.EncryptedPassword = strings.TrimSpace(c.WebDAVSync.EncryptedPassword)
+	c.WebDAVSync.LastETag = strings.TrimSpace(c.WebDAVSync.LastETag)
+	if c.WebDAVSync.SecretEnv != "" || c.WebDAVSync.Endpoint == "" {
+		c.WebDAVSync.EncryptedPassword = ""
+	}
+	if c.WebDAVSync.LastSyncAtMs < 0 {
+		c.WebDAVSync.LastSyncAtMs = 0
+	}
+	if c.WebDAVSync.LastSyncAction != "push" && c.WebDAVSync.LastSyncAction != "pull" {
+		c.WebDAVSync.LastSyncAction = ""
+	}
 }
 
 // ToSummary 转换为推送给前端的只读配置摘要（严禁回传任何明文或密文凭据）
@@ -932,6 +1003,15 @@ func (c Config) ToSummary() domain.ConfigSummary {
 		ExchangeRate:         c.ExchangeRate,
 		QuotaRules:           quotaSummaries,
 		QuotaPollIntervalSec: c.QuotaPollIntervalSec,
+		WebDAVSync: domain.WebDAVSyncSummary{
+			Endpoint:       c.WebDAVSync.Endpoint,
+			RemotePath:     c.WebDAVSync.RemotePath,
+			Username:       c.WebDAVSync.Username,
+			SecretEnv:      c.WebDAVSync.SecretEnv,
+			HasPassword:    c.WebDAVSync.EncryptedPassword != "",
+			LastSyncAtMs:   c.WebDAVSync.LastSyncAtMs,
+			LastSyncAction: c.WebDAVSync.LastSyncAction,
+		},
 		BackdropMode:         c.BackdropMode,
 		Theme:                c.Theme,
 		AlwaysOnTop:          c.AlwaysOnTop,
@@ -981,6 +1061,15 @@ func maskedQuota(rules []QuotaRulePatch) bool {
 			if containsRedactedPathPlaceholder(field) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func maskedWebDAVSync(ws WebDAVSyncPatch) bool {
+	for _, field := range []string{ws.Endpoint, ws.RemotePath, ws.Username, ws.SecretEnv} {
+		if containsRedactedPathPlaceholder(field) {
+			return true
 		}
 	}
 	return false

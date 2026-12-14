@@ -136,8 +136,20 @@ func RedactSnapshot(snap AppSnapshot) AppSnapshot {
 		snap.Quotas = quotas
 	}
 
+	if snap.Rules != nil {
+		redacted := RedactRules(*snap.Rules)
+		snap.Rules = &redacted
+	}
+
 	snap.Config = RedactConfig(snap.Config)
 	return snap
+}
+
+// RedactRules 对规则文件只读探测结果返回脱敏副本，隐私模式下仅保留数量，隐藏具体文件列表与路径线索
+func RedactRules(view AgentRulesView) AgentRulesView {
+	view.GlobalFiles = nil
+	view.WorkspaceFiles = nil
+	return view
 }
 
 func shortAccount(id string) string { return id[:min(6, len(id))] }
@@ -182,6 +194,20 @@ func RedactConfig(cfg ConfigSummary) ConfigSummary {
 			hidden[i] = hs
 		}
 		cfg.HiddenSessions = hidden
+	}
+
+	// 隐私模式下完整遮盖 WebDAV 连接端点、远端路径、用户名与凭据环境变量名，防止投屏泄露私服或身份线索
+	if cfg.WebDAVSync.Endpoint != "" {
+		cfg.WebDAVSync.Endpoint = "[REDACTED]"
+	}
+	if cfg.WebDAVSync.RemotePath != "" {
+		cfg.WebDAVSync.RemotePath = "[REDACTED]"
+	}
+	if cfg.WebDAVSync.Username != "" {
+		cfg.WebDAVSync.Username = "[REDACTED]"
+	}
+	if cfg.WebDAVSync.SecretEnv != "" {
+		cfg.WebDAVSync.SecretEnv = "[REDACTED]"
 	}
 
 	return cfg

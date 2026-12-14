@@ -1,0 +1,16 @@
+{
+  "client_id": "https://zhaojun233.github.io/Sidexis/kilo-oauth-client.json",
+  "client_name": "Sidexis",
+  "client_uri": "https://github.com/ZhaoJun233/Sidexis",
+  "redirect_uris": [
+    "http://127.0.0.1:48737/kilo/callback"
+  ],
+  "grant_types": [
+    "authorization_code"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none",
+  "scope": "kilo-gateway:profile.read"
+}

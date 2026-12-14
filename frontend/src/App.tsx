@@ -136,6 +136,7 @@ export default function App({ initialSnapshot }: AppProps) {
         <SettingsView
           mockActive={snapshot.mockActive}
           config={snapshot.config}
+          rules={snapshot.rules}
           onUpdateConfig={actions.updateConfig}
           onScanLocalAgents={actions.scanLocalAgents}
           onImportDiscoveredAgents={actions.importDiscoveredAgents}
@@ -143,6 +144,10 @@ export default function App({ initialSnapshot }: AppProps) {
           onRemoveAgent={actions.removeAgent}
           onRestoreHiddenSession={actions.restoreHiddenSession}
           onRestoreAllHiddenSessions={actions.restoreAllHiddenSessions}
+          onRefreshRules={() => void actions.refreshAgentRules()}
+          onTestWebDAVSync={actions.testWebDAVSync}
+          onPushWebDAVSync={actions.pushWebDAVSync}
+          onPullWebDAVSync={actions.pullWebDAVSync}
           onClose={() => setSettingsOpen(false)}
         />
       ) : wideMode ? (
@@ -165,6 +170,8 @@ export default function App({ initialSnapshot }: AppProps) {
           {quotaStrip}
           <ContextMeter
             session={activeSession}
+            rules={snapshot.rules}
+            privacyMode={snapshot.config.privacyMode}
             hideCost={snapshot.config.hideCost}
             currency={currency}
             exchangeRate={exchangeRate}
@@ -173,6 +180,7 @@ export default function App({ initialSnapshot }: AppProps) {
               void actions.setSessionWindowOverride(sid, tokens)
             }
             onOpenPath={(p) => void actions.openPathInExplorer(activeSession.id, p)}
+            onRefreshRules={() => void actions.refreshAgentRules()}
           />
 
           <AnalyticsDeck session={activeSession} trendPoints={trendPoints} />
