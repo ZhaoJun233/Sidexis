@@ -1,12 +1,14 @@
 package claude
 
 import (
+	"context"
 	"fmt"
-	"github.com/ZhaoJun233/sidexis/internal/domain"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ZhaoJun233/sidexis/internal/domain"
 )
 
 func TestProjectAdmissionAndParent(t *testing.T) {
@@ -25,13 +27,16 @@ func TestProjectAdmissionAndParent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for index := 0; index < 12; index++ {
+	for index := 0; index < 13; index++ {
 		id := fmt.Sprintf("s%02d", index)
 		dir := filepath.Join(root, "projects", id)
+		if index == 10 {
+			dir = filepath.Join(root, "projects", "zlast")
+		}
 		mainPath := filepath.Join(dir, id+".jsonl")
 		write(mainPath, "{}\n")
 		stamp := now.Add(-time.Duration(index) * time.Minute)
-		if index == 11 {
+		if index == 12 {
 			stamp = now.Add(-25 * time.Hour)
 		}
 		if err := os.Chtimes(mainPath, stamp, stamp); err != nil {
@@ -41,35 +46,51 @@ func TestProjectAdmissionAndParent(t *testing.T) {
 		write(filepath.Join(dir, id, "subagents", "agent-x.jsonl"), `{"type":"user","message":{"role":"user","content":"demo"}}`+"\n")
 	}
 	write(filepath.Join(root, "sessions", "1.json"), `{"sessionId":"../outside"}`)
-	out := make(chan domain.SessionEvent, 200)
-	adapter := NewAdapter(Options{RootDir: root, PollInterval: 20 * time.Millisecond})
-	go adapter.Start(t.Context(), out)
-	seen := map[string]bool{}
-	timer := time.NewTimer(600 * time.Millisecond)
-	defer timer.Stop()
-	for {
-		select {
-		case event := <-out:
-			if event.SessionID == "s10" || event.SessionID == "s11" || event.SessionID == "../outside" {
-				t.Fatal(event)
+	// 首个项目已排序、其余项目尚未发完时写入，覆盖发现与首次监听之间的交接。
+	for _, size := range []int{0, 200} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			path := filepath.Join(root, "projects", "zlast", "s10.jsonl")
+			write(path, "{}\n")
+			stamp := now.Add(-10 * time.Minute)
+			if err := os.Chtimes(path, stamp, stamp); err != nil {
+				t.Fatal(err)
 			}
-			seen[event.SessionID] = true
-		case <-timer.C:
-			if len(seen) != 10 {
-				t.Fatal(seen)
-			}
-			write(filepath.Join(root, "projects", "s10", "s10.jsonl"), "{}\n{}\n")
-			deadline := time.After(2 * time.Second)
+			out := make(chan domain.SessionEvent, size)
+			adapter := NewAdapter(Options{RootDir: root, PollInterval: 20 * time.Millisecond})
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- adapter.Start(ctx, out) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}()
+			seen := map[string]bool{}
+			deadline := time.After(5 * time.Second)
 			for {
 				select {
 				case ev := <-out:
-					if ev.SessionID == "s10" && ev.Subagent != nil {
-						return
+					if ev.SessionID == "s11" || ev.SessionID == "s12" || ev.SessionID == "../outside" {
+						t.Fatal(ev)
 					}
+					if ev.SessionID == "s10" {
+						if len(seen) != 10 {
+							t.Fatal(seen)
+						}
+						if ev.Subagent != nil {
+							return
+						}
+						continue
+					}
+					if len(seen) == 0 {
+						write(path, "{}\n{}\n")
+					}
+					seen[ev.SessionID] = true
 				case <-deadline:
-					t.Fatal("运行期主日志更新没有准入子项")
+					t.Fatal("交接期间主日志更新没有准入子项", seen)
 				}
 			}
-		}
+		})
 	}
 }

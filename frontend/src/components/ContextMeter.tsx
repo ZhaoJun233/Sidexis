@@ -50,6 +50,8 @@ export function ContextMeter({
   const remaining = Math.max(0, context.windowTokens - context.currentTokens);
   const total = (context.totalCacheReadTokens || 0) + (context.totalCacheCreationTokens || 0) +
     (context.totalInputTokens || 0) + (context.totalOutputTokens || 0);
+  const saturated = context.tokensSaturated || total > Number.MAX_SAFE_INTEGER;
+  const tokenLabel = saturated ? `≥${Math.floor(Number.MAX_SAFE_INTEGER / 1e15)}P` : formatTokens(total);
   const percent = formatPercent(context.ratio);
   const cost = formatCostWithCurrency(context.estimatedCostUsd, context.hasCost, currency, exchangeRate);
 
@@ -115,8 +117,8 @@ export function ContextMeter({
           </div>
         )}
         <div className="sx-metrics">
-          <div title={`输入 ${(context.totalInputTokens || 0).toLocaleString()} · 输出 ${(context.totalOutputTokens || 0).toLocaleString()}`}>
-            累计 Token<strong>{formatTokens(total)}</strong>
+          <div title={saturated ? `累计 Token ≥ ${Number.MAX_SAFE_INTEGER.toLocaleString()}` : `输入 ${(context.totalInputTokens || 0).toLocaleString()} · 输出 ${(context.totalOutputTokens || 0).toLocaleString()}`}>
+            累计 Token<strong>{tokenLabel}</strong>
           </div>
           <div>缓存命中<strong>{formatPercent(context.cacheHitRate)}</strong></div>
           {!hideCost && (

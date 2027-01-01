@@ -11,6 +11,7 @@ import (
 
 	"github.com/ZhaoJun233/sidexis/internal/config"
 	"github.com/ZhaoJun233/sidexis/internal/domain"
+	"github.com/ZhaoJun233/sidexis/internal/errcluster"
 )
 
 const (
@@ -26,19 +27,20 @@ const (
 
 // Options 配置单所有权 State Hub 的运行参数与可注入时钟
 type Options struct {
-	InitialConfig        config.Config
-	Clock                func() time.Time
-	ThrottleInterval     time.Duration
-	TickInterval         time.Duration
-	AutoSwitchDebounce   time.Duration
-	IdleTimeout          time.Duration
-	PermissionMarkAfter  time.Duration
-	PermissionAlertAfter time.Duration
-	SubagentArchiveAfter time.Duration
-	SubagentAlertMinDur  time.Duration
-	ErrorCooldown        time.Duration
+	InitialConfig          config.Config
+	Clock                  func() time.Time
+	ThrottleInterval       time.Duration
+	TickInterval           time.Duration
+	AutoSwitchDebounce     time.Duration
+	IdleTimeout            time.Duration
+	PermissionMarkAfter    time.Duration
+	PermissionAlertAfter   time.Duration
+	SubagentArchiveAfter   time.Duration
+	SubagentAlertMinDur    time.Duration
+	ErrorCooldown          time.Duration
 	OnSnapshot             func(domain.AppSnapshot)
 	AlertsOut              chan<- domain.AlertEvent
+	OnSourceObserved       func(domain.AgentSourceConfig)
 	OnSessionUnhidden      func(sessionID string)
 	OnActiveProjectChanged func(projectPath string)
 }
@@ -81,58 +83,101 @@ type subagentRecord struct {
 	order         int
 }
 
+type requestKey struct{ kind, sourceID, id string }
+
+func (k requestKey) order(at time.Time) domain.RequestOrder {
+	return domain.RequestOrder{At: at, Kind: k.kind, Source: k.sourceID, ID: k.id}
+}
+
+type requestDetails struct {
+	errorCategory                                     domain.ErrorCategory
+	errorSummary                                      string
+	totalDurationMs, ttftMs, thinkingMs, toolStreamMs int64
+	ttftApproximate, estimatedDuration                bool
+}
+
+func classifyRequestError(r *domain.RequestMetricPayload, status domain.RequestStatus) domain.ErrorCategory {
+	if status != domain.RequestError && status != domain.RequestRateLimited {
+		return ""
+	}
+	return errcluster.Classify(errcluster.Input{IsError: true, Kind: "request", Status: string(status), HTTPCode: r.HTTPCode, Summary: r.ErrorSummary})
+}
+
+func (d *requestDetails) merge(r *domain.RequestMetricPayload, status domain.RequestStatus, category domain.ErrorCategory, wins bool) {
+	d.totalDurationMs, d.estimatedDuration = domain.RequestDuration(d.totalDurationMs, d.estimatedDuration, r.TotalDurationMs, r.EstimatedDuration)
+	d.thinkingMs = max(d.thinkingMs, r.ThinkingMs)
+	d.toolStreamMs = max(d.toolStreamMs, r.ToolStreamMs)
+	if !wins {
+		d.ttftMs, d.ttftApproximate = domain.RequestTTFT(d.ttftMs, d.ttftApproximate, r.TTFTMs, r.TTFTApproximate)
+		return
+	}
+	d.ttftMs, d.ttftApproximate = domain.RequestTTFT(r.TTFTMs, r.TTFTApproximate, d.ttftMs, d.ttftApproximate)
+	d.errorCategory, d.errorSummary = "", ""
+	if status == domain.RequestError || status == domain.RequestRateLimited {
+		d.errorSummary = strings.Clone(domain.ErrorSummary(r.ErrorSummary))
+		d.errorCategory = category
+	}
+}
+
 type requestMetricRecord struct {
+	requestDetails
+	sourceRoot          string
+	isMock              bool
 	id                  string
 	subagentID          string
 	subagentName        string
 	isSubagent          bool
 	model               string
 	timestamp           time.Time
-	totalDurationMs     int64
-	ttftMs              int64
-	ttftApproximate     bool
-	thinkingMs          int64
-	toolStreamMs        int64
 	inputTokens         int64
 	cacheCreationTokens int64
 	cacheReadTokens     int64
 	outputTokens        int64
 	status              string
-	errorSummary        string
 }
 
 type sessionRecord struct {
-	id              string
-	source          string
-	name            string
-	hasExplicitName bool
-	hasPromptName   bool
-	projectName     string
-	projectPath     string
-	logPath         string
-	model           string
-	startedAt       time.Time
-	updatedAt       time.Time
+	// 同一原生 ID 的各来源独立持有完整状态，链首是最近收到事件的实例。
+	nextSource            *sessionRecord
+	instance              uint64
+	sourceRoot            string
+	adapterKind, sourceID string
+	isMock                bool
+	id                    string
+	source                string
+	name                  string
+	hasExplicitName       bool
+	hasPromptName         bool
+	projectName           string
+	projectPath           string
+	logPath               string
+	model                 string
+	modelSince            time.Time // 仅保存可信原始时刻，缺时刻的初值不建立边界
+	unconfirmedRequest    string    // 尚待可信时间确认的显式请求，不一定已获准更新会话模型
+	turns                 domain.TurnModels
+	startedAt             time.Time
+	updatedAt             time.Time
 
 	currentInput        int64
 	currentCacheCreate  int64
 	currentCacheRead    int64
 	currentOutput       int64
 	nativeContextWindow int
+	windowSince         time.Time
+	waterSince          time.Time // 当前用量与红线周期共用，独立于窗口和累计
+	counterSince        time.Time
 	windowOverride      int
 	compactCount        int
 
-	hasNativeCost     bool
-	nativeCostUSD     float64
-	nativeUnknownCost bool
-	nativeTotalInput  int64
-	nativeTotalOutput int64
-	nativeTotalCC     int64
-	nativeTotalCR     int64
+	nativeUsage       domain.CostStatePayload
+	amountOnly        bool
+	inclusiveMessages bool
+	childUsage        map[string]domain.CostStatePayload
 	messageUsageByID  map[string]tokenBucket
 
-	requestsByID   map[string]*requestMetricRecord
-	requestOrder   []string
+	requestUsage   map[string]pricedUsage
+	requestsByID   map[requestKey]*requestMetricRecord
+	requestOrder   []requestKey
 	subagents      map[string]*subagentRecord
 	nextSubOrder   int
 	pendingTools   map[string]*pendingTool
@@ -170,12 +215,14 @@ const (
 )
 
 type sessionInfoReply struct {
+	isMock      bool
 	source      string
 	displayName string
 	exists      bool
 }
 
 type hubCommand struct {
+	instance         uint64
 	kind             cmdKind
 	sessionID        string
 	subagentID       string
@@ -187,7 +234,7 @@ type hubCommand struct {
 	cfg              config.Config
 	mockActive       bool
 	wideMode         bool
-	externalQuotas   []domain.QuotaItemView
+	quotaBatch       domain.QuotaBatch
 	discoverySummary domain.DiscoverySummary
 	rules            *domain.AgentRulesView
 	replySnapshot    chan domain.AppSnapshot
@@ -201,35 +248,42 @@ type hubCommand struct {
 
 // Hub 由单个 goroutine 独占维护所有会话内存状态，对外只通过 channel 与只读快照交互
 type Hub struct {
-	opts              Options
-	clock             func() time.Time
-	eventsCh          chan domain.SessionEvent
-	cmdCh             chan hubCommand
-	alerts            *AlertEvaluator
+	opts                   Options
+	clock                  func() time.Time
+	eventsCh               chan domain.SessionEvent
+	cmdCh                  chan hubCommand
+	stopped                chan struct{}
+	alerts                 *AlertEvaluator
 	onSnapshot             func(domain.AppSnapshot)
 	alertsOut              chan<- domain.AlertEvent
+	onSourceObserved       func(domain.AgentSourceConfig)
 	onSessionUnhidden      func(sessionID string)
 	onActiveProjectChanged func(projectPath string)
 
 	// 以下字段严格仅由 Run() 所在单写者 goroutine 读写
 	cfg                     config.Config
 	mockActive              bool
+	mockStopped             bool // 区分尚未接管回放生命周期与显式停止，后者拒收在途事件。
+	viewGeneration          uint64
+	viewSession             string
+	viewRows                []domain.RequestMetricView
 	wideMode                bool
 	discoverySummary        domain.DiscoverySummary
 	rules                   *domain.AgentRulesView
 	lastNotifiedProjectPath string
 	mockAliases             map[string]string
-	mockHidden       map[string]config.HiddenSessionRecord
-	sessions         map[string]*sessionRecord
-	nativeQuotas     map[string]domain.QuotaItemView
-	externalQuotas   []domain.QuotaItemView
-	activeSessionID  string
-	pinned           bool
-	lastSwitchAt     time.Time
-	pendingSessionID string
-	pendingUntil     time.Time
-	lastInspection   time.Time
-	dirty            bool
+	mockHidden              map[string]config.HiddenSessionRecord
+	retired                 map[string]uint64
+	sessions                map[string]*sessionRecord
+	nativeQuotas            map[string]domain.QuotaItemView
+	externalQuotas          []domain.QuotaItemView
+	activeSessionID         string
+	pinned                  bool
+	lastSwitchAt            time.Time
+	pendingSessionID        string
+	pendingUntil            time.Time
+	lastInspection          time.Time
+	dirty                   bool
 }
 
 // New 创建 State Hub 实例
@@ -265,7 +319,7 @@ func New(opts Options) *Hub {
 		opts.ErrorCooldown = DefaultErrorCooldown
 	}
 
-	cfg := opts.InitialConfig
+	cfg := opts.InitialConfig.Clone()
 	cfg.Normalize()
 
 	eval := NewAlertEvaluator()
@@ -273,22 +327,27 @@ func New(opts Options) *Hub {
 	eval.permissionAlertAfter = opts.PermissionAlertAfter
 	eval.subagentAlertMinDur = opts.SubagentAlertMinDur
 
-	return &Hub{
-		opts:              opts,
-		clock:             opts.Clock,
-		eventsCh:          make(chan domain.SessionEvent, 512),
-		cmdCh:             make(chan hubCommand, 64),
-		alerts:            eval,
+	h := &Hub{
+		opts:                   opts,
+		clock:                  opts.Clock,
+		eventsCh:               make(chan domain.SessionEvent, 512),
+		cmdCh:                  make(chan hubCommand, 64),
+		stopped:                make(chan struct{}),
+		alerts:                 eval,
 		onSnapshot:             opts.OnSnapshot,
 		alertsOut:              opts.AlertsOut,
+		onSourceObserved:       opts.OnSourceObserved,
 		onSessionUnhidden:      opts.OnSessionUnhidden,
 		onActiveProjectChanged: opts.OnActiveProjectChanged,
 		cfg:                    cfg,
-		mockAliases:       make(map[string]string),
-		mockHidden:        make(map[string]config.HiddenSessionRecord),
-		sessions:          make(map[string]*sessionRecord),
-		nativeQuotas:      make(map[string]domain.QuotaItemView),
+		mockAliases:            make(map[string]string),
+		mockHidden:             make(map[string]config.HiddenSessionRecord),
+		retired:                make(map[string]uint64),
+		sessions:               make(map[string]*sessionRecord),
+		nativeQuotas:           make(map[string]domain.QuotaItemView),
 	}
+	h.inspectQuotaTimes(opts.Clock().UnixMilli())
+	return h
 }
 
 // Events 返回供各数据源适配器写入统一领域事件的只写 channel
@@ -298,6 +357,7 @@ func (h *Hub) Events() chan<- domain.SessionEvent {
 
 // Run 启动单所有权事件聚合循环与 100ms 节流推送定时器，直至 ctx 取消退出
 func (h *Hub) Run(ctx context.Context) {
+	defer close(h.stopped)
 	throttleTicker := time.NewTicker(h.opts.ThrottleInterval)
 	defer throttleTicker.Stop()
 
@@ -402,7 +462,17 @@ func (h *Hub) SetMockActive(ctx context.Context, active bool) {
 
 // ClearSourceSessions 移除指定来源（如 "mock"）的会话数据
 func (h *Hub) ClearSourceSessions(ctx context.Context, source string) {
-	h.sendSync(ctx, hubCommand{kind: cmdClearSourceSessions, source: source})
+	h.sendSync(ctx, hubCommand{kind: cmdClearSourceSessions, source: source, isMock: source == "mock"})
+}
+
+// RetireAdapter 拒收旧实例迟到的事件，不影响同路径复启的新监听。
+func (h *Hub) RetireAdapter(ctx context.Context, id string, instance uint64) {
+	h.sendSync(ctx, hubCommand{kind: cmdClearSourceSessions, source: id, instance: instance})
+}
+
+// ClearAdapterSessions 按已注册来源标识清理真实会话。
+func (h *Hub) ClearAdapterSessions(ctx context.Context, id string) {
+	h.sendSync(ctx, hubCommand{kind: cmdClearSourceSessions, source: id})
 }
 
 // SetWideMode 同步当前单窗体宽查询视图展开状态
@@ -410,11 +480,22 @@ func (h *Hub) SetWideMode(ctx context.Context, wide bool) {
 	h.sendSync(ctx, hubCommand{kind: cmdSetWideMode, wideMode: wide})
 }
 
-// SetExternalQuotas 由后台只读额度轮询器写入 HTTP / 本地预算额度结果，并在 Hub 单写者内触发告警评估
+// SetExternalQuotas 兼容旧轮询器。空切片无法证明版本，清空须通过带版本的批次。
 func (h *Hub) SetExternalQuotas(ctx context.Context, items []domain.QuotaItemView) {
-	copied := make([]domain.QuotaItemView, len(items))
-	copy(copied, items)
-	h.sendSync(ctx, hubCommand{kind: cmdSetExternalQuotas, externalQuotas: copied})
+	if len(items) == 0 {
+		return
+	}
+	h.setExternalQuotaBatch(ctx, domain.QuotaBatch{Revision: int64(items[0].Revision), Items: items})
+}
+
+// SetExternalQuotaBatch 同步提交 HTTP 与本地预算全量结果，Hub 退出时解除等待。
+func (h *Hub) SetExternalQuotaBatch(batch domain.QuotaBatch) {
+	h.setExternalQuotaBatch(context.Background(), batch)
+}
+
+func (h *Hub) setExternalQuotaBatch(ctx context.Context, batch domain.QuotaBatch) {
+	batch.Items = slices.Clone(batch.Items)
+	h.sendSync(ctx, hubCommand{kind: cmdSetExternalQuotas, quotaBatch: batch})
 }
 
 // GetAllSessionRequests 返回当前内存中所有会话的请求明细副本（供当前会话查询与本地预算核算复用）
@@ -441,18 +522,23 @@ func (h *Hub) TickNow(ctx context.Context) {
 
 // GetSessionInfo 经 channel 查询指定会话的来源与当前展示名（不直接读写内部 map）
 func (h *Hub) GetSessionInfo(ctx context.Context, sessionID string) (source, displayName string, exists bool) {
+	source, displayName, exists, _ = h.GetSessionIdentity(ctx, sessionID)
+	return
+}
+
+func (h *Hub) GetSessionIdentity(ctx context.Context, sessionID string) (source, displayName string, exists, isMock bool) {
 	reply := make(chan sessionInfoReply, 1)
 	cmd := hubCommand{kind: cmdGetSessionInfo, sessionID: sessionID, replySessionInfo: reply}
 	select {
 	case h.cmdCh <- cmd:
 	case <-ctx.Done():
-		return "", "", false
+		return "", "", false, false
 	}
 	select {
 	case res := <-reply:
-		return res.source, res.displayName, res.exists
+		return res.source, res.displayName, res.exists, res.isMock
 	case <-ctx.Done():
-		return "", "", false
+		return "", "", false, false
 	}
 }
 
@@ -508,11 +594,14 @@ func (h *Hub) sendSync(ctx context.Context, cmd hubCommand) {
 	cmd.replyDone = done
 	select {
 	case h.cmdCh <- cmd:
+	case <-h.stopped:
+		return
 	case <-ctx.Done():
 		return
 	}
 	select {
 	case <-done:
+	case <-h.stopped:
 	case <-ctx.Done():
 	}
 }
@@ -573,13 +662,16 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 			if cmd.windowOverride < 0 {
 				cmd.windowOverride = 0
 			}
-			sess.windowOverride = cmd.windowOverride
+			for part := sess; part != nil; part = part.nextSource {
+				part.windowOverride = cmd.windowOverride
+			}
 			h.dirty = true
 			h.emitSnapshot()
 		}
 		close(cmd.replyDone)
 
 	case cmdUpdateConfig:
+		h.viewGeneration++
 		if h.cfg.QuotaRevision != cmd.cfg.QuotaRevision {
 			for _, old := range h.externalQuotas {
 				for _, prev := range h.cfg.QuotaRules {
@@ -590,9 +682,18 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 			}
 			h.externalQuotas = nil
 		}
+		if h.cfg.PrivacyMode != cmd.cfg.PrivacyMode || h.cfg.DND != cmd.cfg.DND {
+			for _, st := range h.alerts.states {
+				st.drain()
+			}
+		}
 		prevHidden := h.cfg.HiddenSessions
 		h.cfg = cmd.cfg.Clone()
+		if h.cfg.Collapsed {
+			h.wideMode = false
+		}
 		h.cfg.Normalize()
+		h.inspectQuotaTimes(h.clock().UnixMilli())
 		for sid := range h.cfg.HiddenSessions {
 			if _, wasHidden := prevHidden[sid]; !wasHidden {
 				h.alerts.ResetSession(sid)
@@ -607,24 +708,46 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		close(cmd.replyDone)
 
 	case cmdSetMockActive:
+		h.viewGeneration++
 		h.mockActive = cmd.mockActive
+		h.mockStopped = !cmd.mockActive
 		h.dirty = true
 		h.emitSnapshot()
 		close(cmd.replyDone)
 
 	case cmdClearSourceSessions:
-		for id, sess := range h.sessions {
-			if sess.source == cmd.source {
-				delete(h.sessions, id)
+		if cmd.instance != 0 {
+			h.retired[cmd.source] = max(h.retired[cmd.source], cmd.instance)
+		}
+		for id, head := range h.sessions {
+			removed := false
+			for link := &head; *link != nil; {
+				sess := *link
+				if sess.isMock == cmd.isMock && (cmd.isMock || sess.sourceID == cmd.source && (cmd.instance == 0 || sess.instance <= cmd.instance)) {
+					removed = true
+					h.alerts.retire(sess)
+					*link = sess.nextSource
+					continue
+				}
+				link = &sess.nextSource
+			}
+			if !removed {
+				continue
+			}
+			if head == nil {
 				h.alerts.ResetSession(id)
+				delete(h.sessions, id)
+			} else {
+				h.sessions[id] = head
 			}
 		}
-		if cmd.source == "mock" {
+		if cmd.isMock {
+			h.mockActive, h.mockStopped = false, true
 			h.mockAliases = make(map[string]string)
 			h.mockHidden = make(map[string]config.HiddenSessionRecord)
 		}
-		for qid, q := range h.nativeQuotas {
-			if q.Scope == cmd.source {
+		for qid := range h.nativeQuotas {
+			if cmd.isMock {
 				delete(h.nativeQuotas, qid)
 				h.alerts.ResetQuota(qid)
 			}
@@ -638,19 +761,21 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		close(cmd.replyDone)
 
 	case cmdSetWideMode:
-		h.wideMode = cmd.wideMode
+		h.wideMode = cmd.wideMode && !h.cfg.Collapsed
 		h.dirty = true
 		h.emitSnapshot()
 		close(cmd.replyDone)
 
 	case cmdSetExternalQuotas:
-		if len(cmd.externalQuotas) > 0 && cmd.externalQuotas[0].Revision != h.cfg.QuotaRevision {
+		if cmd.quotaBatch.Revision != int64(h.cfg.QuotaRevision) {
 			close(cmd.replyDone)
 			return
 		}
-		h.externalQuotas = cmd.externalQuotas
+		h.externalQuotas = cmd.quotaBatch.Items
 		now := h.clock()
-		for _, q := range h.externalQuotas {
+		for i, q := range h.externalQuotas {
+			q = domain.ApplyQuotaFreshness(q, now.UnixMilli())
+			h.externalQuotas[i] = q
 			if alert := h.alerts.EvaluateQuota(q, "", now); alert != nil {
 				h.sendAlert(*alert)
 			}
@@ -670,6 +795,7 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		if sess, ok := h.sessions[cmd.sessionID]; ok {
 			disp, _, _ := h.resolveSessionName(sess)
 			cmd.replySessionInfo <- sessionInfoReply{
+				isMock:      sess.isMock,
 				source:      sess.source,
 				displayName: disp,
 				exists:      true,
@@ -693,6 +819,7 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		close(cmd.replyDone)
 
 	case cmdHideSession:
+		h.viewGeneration++
 		sid := strings.TrimSpace(cmd.sessionID)
 		if sid != "" {
 			rec := cmd.hiddenRec
@@ -707,7 +834,7 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 					rec.Source = sess.source
 				}
 			}
-			if cmd.isMock || rec.Source == "mock" {
+			if cmd.isMock {
 				h.mockHidden[sid] = rec
 			} else {
 				if h.cfg.HiddenSessions == nil {
@@ -726,6 +853,7 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		close(cmd.replyDone)
 
 	case cmdRestoreHiddenSession:
+		h.viewGeneration++
 		sid := strings.TrimSpace(cmd.sessionID)
 		if sid != "" {
 			delete(h.mockHidden, sid)
@@ -739,6 +867,7 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 		close(cmd.replyDone)
 
 	case cmdRestoreAllHidden:
+		h.viewGeneration++
 		h.mockHidden = make(map[string]config.HiddenSessionRecord)
 		h.cfg.HiddenSessions = make(map[string]config.HiddenSessionRecord)
 		if h.activeSessionID == "" {
@@ -770,7 +899,7 @@ func (h *Hub) handleCommand(cmd hubCommand) {
 }
 
 func (h *Hub) handleEvent(ev domain.SessionEvent) {
-	if ev.SessionID == "" {
+	if ev.SessionID == "" || (ev.IsMock && h.mockStopped) {
 		return
 	}
 	now := h.clock()
@@ -779,10 +908,17 @@ func (h *Hub) handleEvent(ev domain.SessionEvent) {
 		ts = now
 	}
 
+	if ev.SourceInstanceID != 0 && ev.SourceInstanceID <= h.retired[ev.SourceID] {
+		return
+	}
+	if old := h.sessions[ev.SessionID]; old != nil && old.isMock != ev.IsMock {
+		return
+	}
 	// 续聊自动重现护栏：仅内容类实时事件且时间戳严格晚于 HiddenAtMs 才解除隐藏；历史回放与 EventSessionMeta 绝不复活
-	if rec, hidden, isMock := h.getHiddenRecord(ev.SessionID); hidden {
+	if rec, hidden := h.getHiddenRecord(ev.SessionID, ev.IsMock); hidden {
 		if isContentResurfaceEvent(ev.Type) && ts.UnixMilli() > rec.HiddenAtMs {
-			if isMock {
+			h.viewGeneration++
+			if ev.IsMock {
 				delete(h.mockHidden, ev.SessionID)
 			} else {
 				delete(h.cfg.HiddenSessions, ev.SessionID)
@@ -793,20 +929,22 @@ func (h *Hub) handleEvent(ev domain.SessionEvent) {
 		}
 	}
 
-	sess := h.getOrCreateSession(ev.SessionID, ev.Source, ts)
+	sess := h.getOrCreateSession(ev, ts)
 	if ts.After(sess.updatedAt) {
 		sess.updatedAt = ts
 	}
 
 	switch ev.Type {
 	case domain.EventSessionMeta:
-		h.applySessionMeta(sess, ev.Meta, ts)
+		if ev.SubagentID == "" {
+			h.applySessionMeta(sess, ev.Meta, ts)
+		}
 
 	case domain.EventTokenUsage:
 		h.applyTokenUsage(sess, ev, ts, now)
 
 	case domain.EventCostState:
-		h.applyCostState(sess, ev.CostState)
+		h.applyCostState(sess, ev.SubagentID, ev.CostState, ts)
 
 	case domain.EventToolCall:
 		h.applyToolCall(sess, ev, ts)
@@ -831,7 +969,7 @@ func (h *Hub) handleEvent(ev domain.SessionEvent) {
 
 	case domain.EventQuotaUpdate:
 		// 真实会话日志缺少可信的端点与账号绑定，不作为订阅额度或告警依据。
-		if ev.Source == "mock" {
+		if ev.IsMock {
 			h.applyQuotaUpdate(ev, ts, now)
 		}
 	}
@@ -851,11 +989,21 @@ func (h *Hub) handleEvent(ev domain.SessionEvent) {
 	h.dirty = true
 }
 
-func (h *Hub) getOrCreateSession(id, source string, ts time.Time) *sessionRecord {
-	sess, ok := h.sessions[id]
-	if ok {
+func (h *Hub) getOrCreateSession(ev domain.SessionEvent, ts time.Time) *sessionRecord {
+	id, source := ev.SessionID, ev.Source
+	head := h.sessions[id]
+	for link := &head; *link != nil; link = &(*link).nextSource {
+		sess := *link
+		if sess.instance != ev.SourceInstanceID || sess.sourceID != ev.SourceID || sess.adapterKind != ev.AdapterKind {
+			continue
+		}
 		if sess.source == "" && source != "" {
 			sess.source = source
+		}
+		if sess != head {
+			*link = sess.nextSource
+			sess.nextSource = head
+			h.sessions[id] = sess
 		}
 		return sess
 	}
@@ -863,19 +1011,65 @@ func (h *Hub) getOrCreateSession(id, source string, ts time.Time) *sessionRecord
 	if len(name) > 12 {
 		name = name[:12]
 	}
-	sess = &sessionRecord{
+	sess := &sessionRecord{
+		nextSource:       head,
+		instance:         ev.SourceInstanceID,
+		isMock:           ev.IsMock,
+		adapterKind:      ev.AdapterKind,
+		sourceID:         ev.SourceID,
 		id:               id,
 		source:           source,
 		name:             name,
 		startedAt:        ts,
 		updatedAt:        ts,
 		messageUsageByID: make(map[string]tokenBucket),
-		requestsByID:     make(map[string]*requestMetricRecord),
+		requestUsage:     make(map[string]pricedUsage),
+		requestsByID:     make(map[requestKey]*requestMetricRecord),
 		subagents:        make(map[string]*subagentRecord),
 		pendingTools:     make(map[string]*pendingTool),
 	}
+	if !ev.IsMock && ev.SourceID != "" {
+		for _, spec := range h.cfg.Agents {
+			if spec.Enabled && spec.ID == ev.SourceID && spec.Kind == ev.AdapterKind {
+				sess.sourceRoot = spec.LogDir
+				if h.onSourceObserved != nil {
+					h.onSourceObserved(spec)
+				}
+				break
+			}
+		}
+	}
+	if head != nil {
+		sess.windowOverride = head.windowOverride
+	}
 	h.sessions[id] = sess
 	return sess
+}
+
+func acceptsObservation(since, at time.Time, estimated bool) bool {
+	return since.IsZero() || !estimated && !at.Before(since)
+}
+
+func (s *sessionRecord) acceptsModel(at time.Time, estimated bool) bool {
+	return acceptsObservation(s.modelSince, at, estimated)
+}
+
+func (s *sessionRecord) setModel(model string, at time.Time, estimated bool) {
+	s.model = model
+	if !estimated && !at.IsZero() {
+		s.modelSince = at
+	}
+}
+
+// 原生窗口同时受模型和自身的可信边界约束；纯窗口刷新不改变模型归属。
+func (s *sessionRecord) updateWindow(window int, at time.Time, estimated bool) {
+	if window <= 0 || !s.acceptsModel(at, estimated) || !acceptsObservation(s.windowSince, at, estimated) {
+		return
+	}
+	s.nativeContextWindow = window
+	if !estimated {
+		s.windowSince = at
+	}
 }
 
 func (h *Hub) applySessionMeta(sess *sessionRecord, meta *domain.SessionMetaPayload, ts time.Time) {
@@ -912,9 +1106,9 @@ func (h *Hub) applySessionMeta(sess *sessionRecord, meta *domain.SessionMetaPayl
 	} else if !sess.hasExplicitName && !sess.hasPromptName && strings.TrimSpace(meta.Name) != "" {
 		isRawIDFallback := sess.name == "" || sess.name == sess.id || strings.HasPrefix(sess.id, sess.name)
 		// 对非 claude 来源（如 mock 适配器）或尚未命名的会话，允许写入初始可读名称
-		if isRawIDFallback || sess.source == "mock" {
+		if isRawIDFallback || sess.isMock {
 			sess.name = strings.TrimSpace(meta.Name)
-			if sess.source == "mock" {
+			if sess.isMock {
 				sess.hasExplicitName = true
 			}
 		}
@@ -923,8 +1117,11 @@ func (h *Hub) applySessionMeta(sess *sessionRecord, meta *domain.SessionMetaPayl
 	if meta.LogPath != "" {
 		sess.logPath = meta.LogPath
 	}
-	if meta.Model != "" {
-		sess.model = meta.Model
+	if !meta.ModelTimeEstimated {
+		sess.turns.Record(ts, meta.Model)
+	}
+	if meta.Model != "" && sess.acceptsModel(ts, meta.ModelTimeEstimated) {
+		sess.setModel(meta.Model, ts, meta.ModelTimeEstimated)
 	}
 	if !meta.StartedAt.IsZero() && (sess.startedAt.IsZero() || meta.StartedAt.Before(sess.startedAt)) {
 		sess.startedAt = meta.StartedAt
@@ -939,14 +1136,14 @@ func (h *Hub) applyTokenUsage(sess *sessionRecord, ev domain.SessionEvent, ts, n
 	if u == nil {
 		return
 	}
-	if u.Model != "" && ev.SubagentID == "" {
+	if u.Model != "" && ev.SubagentID == "" && (!u.InclusiveInput || sess.acceptsModel(ts, u.ModelTimeEstimated)) {
 		// 若已有带窗口标签的同族模型名（如 [1m]），避免被无标签短名覆盖导致丢失标签
 		if sess.model == "" || domain.ParseModelWindowTag(u.Model) > 0 || domain.ParseModelWindowTag(sess.model) == 0 {
-			sess.model = u.Model
+			sess.setModel(u.Model, ts, !u.InclusiveInput || u.ModelTimeEstimated)
 		}
 	}
-	if u.NativeContextWindow > 0 && ev.SubagentID == "" {
-		sess.nativeContextWindow = u.NativeContextWindow
+	if ev.SubagentID == "" {
+		sess.updateWindow(u.NativeContextWindow, ts, u.ModelTimeEstimated)
 	}
 	if u.ContextWindowOverride > 0 && ev.SubagentID == "" {
 		sess.windowOverride = u.ContextWindowOverride
@@ -954,17 +1151,16 @@ func (h *Hub) applyTokenUsage(sess *sessionRecord, ev domain.SessionEvent, ts, n
 
 	// 按去重后的 message.id 累计总用量（避免流式多次推送同消息重复计费）
 	if u.MessageID != "" {
-		prev := sess.messageUsageByID[u.MessageID]
-		sess.messageUsageByID[u.MessageID] = tokenBucket{
-			input:       maxInt64(prev.input, u.InputTokens),
-			cacheCreate: maxInt64(prev.cacheCreate, u.CacheCreationTokens),
-			cacheRead:   maxInt64(prev.cacheRead, u.CacheReadTokens),
-			output:      maxInt64(prev.output, u.OutputTokens),
-		}
+		usage := tokenBucket{u.InputTokens, u.CacheCreationTokens, u.CacheReadTokens, u.OutputTokens}
+		sess.inclusiveMessages = sess.inclusiveMessages || u.InclusiveInput
+		sess.messageUsageByID[u.MessageID] = sess.messageUsageByID[u.MessageID].merge(usage, u.InclusiveInput)
 	}
 
-	// 主会话上下文水位仅取主链最新一次有效 usage，避免子 Agent 侧链干扰主水位
-	if ev.SubagentID == "" {
+	// 历史消息仍能补账，但旧水位不能触发或解除本轮红线。
+	if ev.SubagentID == "" && (!u.InclusiveInput || acceptsObservation(sess.waterSince, ts, u.ModelTimeEstimated)) {
+		if u.InclusiveInput && !u.ModelTimeEstimated {
+			sess.waterSince = ts
+		}
 		sess.currentInput = u.InputTokens
 		sess.currentCacheCreate = u.CacheCreationTokens
 		sess.currentCacheRead = u.CacheReadTokens
@@ -975,38 +1171,69 @@ func (h *Hub) applyTokenUsage(sess *sessionRecord, ev domain.SessionEvent, ts, n
 		ratio := float64(curTokens) / float64(spec.ContextWindow)
 		if !h.isSessionHidden(sess.id) {
 			dispName, _, _ := h.resolveSessionName(sess)
-			if alert := h.alerts.EvaluateRedline(sess.id, dispName, ratio, h.cfg.RedThreshold, now); alert != nil {
+			if alert := h.alerts.EvaluateRedline(sess, dispName, ratio, h.cfg.RedThreshold, now); alert != nil {
 				h.sendAlert(*alert)
 			}
 		}
 	}
 }
 
-func (h *Hub) applyCostState(sess *sessionRecord, cs *domain.CostStatePayload) {
+func (h *Hub) applyCostState(sess *sessionRecord, child string, cs *domain.CostStatePayload, ts time.Time) {
 	if cs == nil {
 		return
 	}
-	sess.hasNativeCost = true
-	sess.nativeCostUSD = cs.TotalCostUSD
-	sess.nativeUnknownCost = cs.HasUnknownModelCost
+	previous := sess.nativeUsage
+	if child != "" {
+		previous = sess.childUsage[child]
+	}
+	count, prior := floorFrom(*cs).count(), floorFrom(previous).count()
+	hasAmount := cs.HasAmount || cs.TotalCostUSD > 0
+	// 过期累计仍可独立补模型和窗口；纯窗口刷新不清零累计。
+	counter := child == "" && cs.InclusiveInput && count > 0
+	accept := !counter || acceptsObservation(sess.counterSince, ts, cs.ModelTimeEstimated)
+	if accept && (count > 0 || len(cs.Models) > 0 && prior == 0) {
+		snapshot := *cs
+		if counter && !cs.ModelTimeEstimated {
+			// 仅等时合并含缓存总量；较新的重建快照可以变小。
+			if ts.Equal(sess.counterSince) {
+				b := floorFrom(previous).merge(floorFrom(snapshot), true)
+				snapshot.InputTokens, snapshot.CacheReadTokens = b.input, b.cacheRead
+				snapshot.CacheCreationTokens, snapshot.OutputTokens = b.cacheCreate, b.output
+				if snapshot.Model == "" {
+					snapshot.Model = previous.Model
+				}
+			}
+			sess.counterSince = ts
+		}
+		snapshot.Models = slices.Clone(cs.Models)
+		if child == "" {
+			// 新分项金额（包括零）或用量增长后，旧总价不再适用。
+			sess.amountOnly = !hasAmount && count <= prior && (previous.HasAmount || previous.TotalCostUSD > 0) &&
+				!slices.ContainsFunc(cs.Models, func(m domain.ModelUsage) bool { return m.HasCost })
+			if sess.amountOnly {
+				snapshot.TotalCostUSD, snapshot.HasAmount = previous.TotalCostUSD, true
+			}
+			sess.nativeUsage = snapshot
+		} else {
+			if sess.childUsage == nil {
+				sess.childUsage = make(map[string]domain.CostStatePayload)
+			}
+			sess.childUsage[child] = snapshot
+		}
+	} else if accept && child == "" && (hasAmount || cs.HasUnknownModelCost) {
+		sess.nativeUsage.HasUnknownModelCost = cs.HasUnknownModelCost
+		if hasAmount {
+			sess.nativeUsage.TotalCostUSD, sess.nativeUsage.HasAmount = cs.TotalCostUSD, true
+			sess.amountOnly = true
+		}
+	}
+	if child != "" || !sess.acceptsModel(ts, cs.ModelTimeEstimated) {
+		return
+	}
 	if cs.Model != "" && (sess.model == "" || domain.ParseModelWindowTag(cs.Model) > 0) {
-		sess.model = cs.Model
+		sess.setModel(cs.Model, ts, !cs.InclusiveInput || cs.ModelTimeEstimated)
 	}
-	if cs.ContextWindow > 0 {
-		sess.nativeContextWindow = cs.ContextWindow
-	}
-	if cs.InputTokens > 0 {
-		sess.nativeTotalInput = cs.InputTokens
-	}
-	if cs.OutputTokens > 0 {
-		sess.nativeTotalOutput = cs.OutputTokens
-	}
-	if cs.CacheCreationTokens > 0 {
-		sess.nativeTotalCC = cs.CacheCreationTokens
-	}
-	if cs.CacheReadTokens > 0 {
-		sess.nativeTotalCR = cs.CacheReadTokens
-	}
+	sess.updateWindow(cs.ContextWindow, ts, cs.ModelTimeEstimated)
 }
 
 func (h *Hub) applyToolCall(sess *sessionRecord, ev domain.SessionEvent, ts time.Time) {
@@ -1067,18 +1294,19 @@ func (h *Hub) applyToolResult(sess *sessionRecord, ev domain.SessionEvent, ts, n
 
 	subName := h.subagentName(sess, ev.SubagentID)
 	h.appendLog(sess, domain.LogEntry{
-		ID:           h.nextLogID(sess, ev.ID),
-		Kind:         "tool_result",
-		TimestampMs:  ts.UnixMilli(),
-		SubagentID:   ev.SubagentID,
-		SubagentName: subName,
-		Title:        toolName + " 结果",
-		Summary:      tr.Summary,
-		Detail:       tr.RawOutput,
-		RawPayload:   tr.RawOutput,
-		ToolUseID:    tr.ToolUseID,
-		ToolName:     toolName,
-		IsError:      tr.IsError,
+		ID:            h.nextLogID(sess, ev.ID),
+		Kind:          "tool_result",
+		TimestampMs:   ts.UnixMilli(),
+		SubagentID:    ev.SubagentID,
+		SubagentName:  subName,
+		Title:         toolName + " 结果",
+		Summary:       tr.Summary,
+		Detail:        tr.RawOutput,
+		RawPayload:    tr.RawOutput,
+		ToolUseID:     tr.ToolUseID,
+		ToolName:      toolName,
+		ErrorCategory: errcluster.Classify(errcluster.Input{IsError: tr.IsError, Kind: "tool_result", HTTPCode: tr.HTTPCode, Summary: tr.Summary}),
+		IsError:       tr.IsError,
 	})
 
 	if tr.IsError {
@@ -1088,7 +1316,7 @@ func (h *Hub) applyToolResult(sess *sessionRecord, ev domain.SessionEvent, ts, n
 				sess.hasUnreadError = true
 			}
 			dispName, _, _ := h.resolveSessionName(sess)
-			if alert := h.alerts.EvaluateError(sess.id, dispName, fmt.Sprintf("%s: %s", toolName, tr.Summary), now); alert != nil {
+			if alert := h.alerts.EvaluateError(sess, dispName, fmt.Sprintf("%s: %s", toolName, tr.Summary), now); alert != nil {
 				h.sendAlert(*alert)
 			}
 		}
@@ -1215,7 +1443,7 @@ func (h *Hub) applySubagentEvent(sess *sessionRecord, ev domain.SessionEvent, ts
 				sess.hasUnreadError = true
 			}
 			dispName, _, _ := h.resolveSessionName(sess)
-			if alert := h.alerts.EvaluateError(sess.id, dispName, fmt.Sprintf("子 Agent「%s」报错：%s", sa.name, sa.actionSummary), now); alert != nil {
+			if alert := h.alerts.EvaluateError(sess, dispName, fmt.Sprintf("子 Agent「%s」报错：%s", sa.name, sa.actionSummary), now); alert != nil {
 				h.sendAlert(*alert)
 			}
 		}
@@ -1223,15 +1451,21 @@ func (h *Hub) applySubagentEvent(sess *sessionRecord, ev domain.SessionEvent, ts
 }
 
 func (h *Hub) applyCompact(sess *sessionRecord, ev domain.SessionEvent, ts time.Time) {
-	sess.compactCount++
-	h.alerts.OnCompact(sess.id)
-
-	// 若压缩事件携带压缩后实时 Token 数，立即回落当前上下文水位，无需等待下一次模型回复
-	if ev.Compact != nil && ev.Compact.PostTokens > 0 && ev.SubagentID == "" {
-		sess.currentInput = ev.Compact.PostTokens
-		sess.currentCacheCreate = 0
-		sess.currentCacheRead = 0
-		sess.currentOutput = 0
+	// 历史压缩仍记入主链次数，但不能复位新水位的告警周期。
+	if ev.SubagentID == "" {
+		sess.compactCount++
+	}
+	if ev.SubagentID == "" && acceptsObservation(sess.waterSince, ts, ev.Compact != nil && ev.Compact.TimeEstimated) {
+		h.alerts.OnCompact(sess)
+		if ev.Compact != nil && !ev.Compact.TimeEstimated {
+			sess.waterSince = ts
+		}
+		if ev.Compact != nil && ev.Compact.PostTokens > 0 {
+			sess.currentInput = ev.Compact.PostTokens
+			sess.currentCacheCreate = 0
+			sess.currentCacheRead = 0
+			sess.currentOutput = 0
+		}
 	}
 
 	summary := "已执行上下文压缩"
@@ -1264,21 +1498,22 @@ func (h *Hub) applyError(sess *sessionRecord, ev domain.SessionEvent, ts, now ti
 		title = fmt.Sprintf("API 重试 (%d/%d)", ev.Error.RetryAttempt, ev.Error.MaxRetries)
 	}
 	h.appendLog(sess, domain.LogEntry{
-		ID:           h.nextLogID(sess, ev.ID),
-		Kind:         "error",
-		TimestampMs:  ts.UnixMilli(),
-		SubagentID:   ev.SubagentID,
-		SubagentName: h.subagentName(sess, ev.SubagentID),
-		Title:        title,
-		Summary:      ev.Error.Message,
-		Detail:       ev.Error.Detail,
-		RawPayload:   ev.Error.Detail,
-		IsError:      true,
+		ID:            h.nextLogID(sess, ev.ID),
+		Kind:          "error",
+		TimestampMs:   ts.UnixMilli(),
+		SubagentID:    ev.SubagentID,
+		SubagentName:  h.subagentName(sess, ev.SubagentID),
+		Title:         title,
+		ErrorCategory: errcluster.Classify(errcluster.Input{IsError: true, Kind: "error", HTTPCode: ev.Error.HTTPCode, Summary: ev.Error.Message}),
+		Summary:       ev.Error.Message,
+		Detail:        ev.Error.Detail,
+		RawPayload:    ev.Error.Detail,
+		IsError:       true,
 	})
 
 	if !h.isSessionHidden(sess.id) {
 		dispName, _, _ := h.resolveSessionName(sess)
-		if alert := h.alerts.EvaluateError(sess.id, dispName, ev.Error.Message, now); alert != nil {
+		if alert := h.alerts.EvaluateError(sess, dispName, ev.Error.Message, now); alert != nil {
 			h.sendAlert(*alert)
 		}
 	}
@@ -1312,6 +1547,31 @@ func (h *Hub) applyUserPrompt(sess *sessionRecord, ev domain.SessionEvent, ts ti
 	})
 }
 
+// 时间回退只可能腾出一个位置，从逐笔去重表中找出窗外最新的一笔。
+func (s *sessionRecord) restoreBoundary() {
+	oldest := s.requestOrder[0]
+	best := oldest
+	at := s.requestsByID[oldest].timestamp
+	for id, usage := range s.requestUsage {
+		key := requestKey{s.adapterKind, s.sourceID, id}
+		if usage.inclusive && s.requestsByID[key] == nil && key.order(usage.at).Compare(best.order(at)) > 0 {
+			best, at = key, usage.at
+		}
+	}
+	if best == oldest {
+		return
+	}
+	u := s.requestUsage[best.id]
+	rec := &requestMetricRecord{id: best.id, sourceRoot: s.sourceRoot, isMock: s.isMock, timestamp: u.at, status: string(u.status), model: u.model, isSubagent: u.sub}
+	rec.setUsage(u.tokenBucket)
+	if u.details != nil {
+		rec.requestDetails = *u.details
+	}
+	delete(s.requestsByID, oldest)
+	s.requestsByID[best] = rec
+	s.requestOrder[0] = best
+}
+
 func (h *Hub) applyRequestMetric(sess *sessionRecord, ev domain.SessionEvent, ts time.Time) {
 	rm := ev.RequestMetric
 	if rm == nil || strings.TrimSpace(rm.RequestID) == "" {
@@ -1321,12 +1581,90 @@ func (h *Hub) applyRequestMetric(sess *sessionRecord, ev domain.SessionEvent, ts
 	subID := ev.SubagentID
 	isSub := rm.IsSubagent || subID != ""
 
-	// 同步记录模型名（主线程未设置模型时补充，不让子 Agent 污染主会话模型）
-	if rm.Model != "" && !isSub && (sess.model == "" || domain.ParseModelWindowTag(rm.Model) > 0 || domain.ParseModelWindowTag(sess.model) == 0) {
-		sess.model = rm.Model
+	key := requestKey{sess.adapterKind, sess.sourceID, reqID}
+	rec, exists := sess.requestsByID[key]
+	stamp := ts
+	if !rm.CompletedAt.IsZero() {
+		stamp = rm.CompletedAt
 	}
-	if rm.NativeContextWindow > 0 && !isSub {
-		sess.nativeContextWindow = rm.NativeContextWindow
+	status := domain.NormalizeRequestStatus(rm.Status)
+	category := classifyRequestError(rm, status)
+	summary := domain.ErrorSummary(rm.ErrorSummary)
+	prev, known := sess.requestUsage[reqID]
+	// 逐出展示窗口后仍按原完成时间判断补报，弱状态只补充同号用量。
+	at, prior := prev.at, prev.status
+	priorCategory := domain.ErrorCategory("")
+	priorSummary := ""
+	if prev.details != nil {
+		priorCategory = prev.details.errorCategory
+		priorSummary = prev.details.errorSummary
+	}
+	if exists {
+		at, prior = rec.timestamp, domain.RequestStatus(rec.status)
+		priorCategory = rec.requestDetails.errorCategory
+		priorSummary = rec.requestDetails.errorSummary
+	}
+	order := domain.CompareRequestClock(status, stamp, rm.EstimatedEnd, prior, at, prev.estimatedEnd)
+	if order == 0 {
+		order = domain.CompareRequestTie(status, category, summary, prior, priorCategory, priorSummary, rm.InclusiveInput)
+	}
+	wins := at.IsZero() || order >= 0 && (rm.InclusiveInput || !stamp.Before(at))
+	if !wins && !(prev.inclusive && rm.InclusiveInput) {
+		return
+	}
+	// 补报不改终态和窗口位置，先合并逐笔证据，再决定是否入窗。
+	var detail requestDetails
+	if exists {
+		detail = rec.requestDetails
+	} else if prev.details != nil {
+		detail = *prev.details
+	}
+	detail.merge(rm, status, category, wins)
+	sess.recordUsage(reqID, rm, isSub, ts, stamp, status, wins, detail)
+	u := sess.requestUsage[reqID]
+	if !wins && !exists {
+		return
+	}
+	if !exists && len(sess.requestOrder) >= defaultMaxRequestEntries {
+		oldest := sess.requestOrder[0]
+		if key.order(stamp).Compare(oldest.order(sess.requestsByID[oldest].timestamp)) <= 0 {
+			return
+		}
+	}
+
+	// 首次显式补模与终态胜负无关；等时换回合后，已见旧号不能再推进边界。
+	current := !isSub
+	if rm.InclusiveInput {
+		current = current && !prev.sub
+		explicit := !rm.ModelInherited && !rm.InferredModel && rm.Model != "" && rm.Model == u.model
+		first := prev.model == "" || prev.inferred
+		// 请求决定待确认号，回合头只建立时间边界，不能因到达较晚撤销确认。
+		if current && first && explicit && rm.ModelTimeEstimated {
+			sess.unconfirmedRequest = reqID
+		}
+		current = current && sess.acceptsModel(u.firstAt, rm.ModelTimeEstimated)
+		if known {
+			confirm := sess.unconfirmedRequest == reqID && prev.model == rm.Model && !rm.ModelTimeEstimated
+			current = current && explicit && (first || confirm) && (sess.modelSince.IsZero() || u.firstAt.After(sess.modelSince))
+		}
+	}
+	if current && rm.Model != "" && !rm.InferredModel && (sess.model == "" || domain.ParseModelWindowTag(rm.Model) > 0 || domain.ParseModelWindowTag(sess.model) == 0) {
+		if rm.InclusiveInput {
+			sess.setModel(rm.Model, u.firstAt, rm.ModelTimeEstimated)
+			if !rm.ModelTimeEstimated {
+				sess.unconfirmedRequest = ""
+			}
+		} else {
+			sess.model = rm.Model
+		}
+	}
+	if current {
+		sess.updateWindow(rm.NativeContextWindow, ts, rm.ModelTimeEstimated)
+	}
+	if !wins {
+		rec.requestDetails, rec.model = detail, u.model
+		rec.setUsage(u.tokenBucket)
+		return
 	}
 
 	subName := strings.TrimSpace(rm.SubagentName)
@@ -1334,18 +1672,21 @@ func (h *Hub) applyRequestMetric(sess *sessionRecord, ev domain.SessionEvent, ts
 		subName = h.subagentName(sess, subID)
 	}
 
-	rec, exists := sess.requestsByID[reqID]
 	if !exists {
-		rec = &requestMetricRecord{
-			id:         reqID,
-			subagentID: subID,
-			isSubagent: isSub,
-			timestamp:  ts,
-			status:     "ok",
-		}
-		sess.requestsByID[reqID] = rec
-		sess.requestOrder = append(sess.requestOrder, reqID)
-		// 控制单会话请求明细内存上限，避免长时间会话无限增长
+		rec = &requestMetricRecord{sourceRoot: sess.sourceRoot, id: reqID, subagentID: subID, isSubagent: isSub, status: "unknown", isMock: ev.IsMock}
+		sess.requestsByID[key] = rec
+	} else if !stamp.Equal(rec.timestamp) {
+		i := slices.Index(sess.requestOrder, key)
+		sess.requestOrder = slices.Delete(sess.requestOrder, i, i+1)
+	}
+	// 按完成时间维护最近 500 条，晚到的旧事件不能挤掉新请求。
+	if !exists || !stamp.Equal(rec.timestamp) {
+		i := sort.Search(len(sess.requestOrder), func(i int) bool {
+			other := sess.requestOrder[i]
+			return other.order(sess.requestsByID[other].timestamp).Compare(key.order(stamp)) > 0
+		})
+		sess.requestOrder = slices.Insert(sess.requestOrder, i, key)
+		rec.timestamp = stamp
 		if len(sess.requestOrder) > defaultMaxRequestEntries {
 			evictID := sess.requestOrder[0]
 			sess.requestOrder = sess.requestOrder[1:]
@@ -1353,44 +1694,19 @@ func (h *Hub) applyRequestMetric(sess *sessionRecord, ev domain.SessionEvent, ts
 		}
 	}
 
-	if rm.Model != "" {
+	if rm.InclusiveInput {
+		rec.model = sess.requestUsage[reqID].model
+	} else if rm.Model != "" {
 		rec.model = rm.Model
 	}
 	if subName != "" {
 		rec.subagentName = subName
 	}
-	if !rm.CompletedAt.IsZero() {
-		rec.timestamp = rm.CompletedAt
-	} else if !ts.IsZero() {
-		rec.timestamp = ts
-	}
-	if rm.TotalDurationMs > rec.totalDurationMs {
-		rec.totalDurationMs = rm.TotalDurationMs
-	}
-	if rm.TTFTMs > 0 {
-		// 精确 TTFT 优先覆盖近似 TTFT
-		if rec.ttftMs == 0 || !rm.TTFTApproximate || rec.ttftApproximate {
-			rec.ttftMs = rm.TTFTMs
-			rec.ttftApproximate = rm.TTFTApproximate
-		}
-	} else if !exists {
-		rec.ttftApproximate = rm.TTFTApproximate
-	}
-	if rm.ThinkingMs > rec.thinkingMs {
-		rec.thinkingMs = rm.ThinkingMs
-	}
-	if rm.ToolStreamMs > rec.toolStreamMs {
-		rec.toolStreamMs = rm.ToolStreamMs
-	}
-	rec.inputTokens = maxInt64(rec.inputTokens, rm.InputTokens)
-	rec.cacheCreationTokens = maxInt64(rec.cacheCreationTokens, rm.CacheCreationTokens)
-	rec.cacheReadTokens = maxInt64(rec.cacheReadTokens, rm.CacheReadTokens)
-	rec.outputTokens = maxInt64(rec.outputTokens, rm.OutputTokens)
-	if rm.Status != "" {
-		rec.status = rm.Status
-	}
-	if rm.ErrorSummary != "" {
-		rec.errorSummary = rm.ErrorSummary
+	rec.requestDetails = detail
+	rec.setUsage(sess.requestUsage[reqID].tokenBucket)
+	rec.status = string(status)
+	if exists && stamp.Before(at) && len(sess.requestOrder) == defaultMaxRequestEntries && sess.requestOrder[0] == key {
+		sess.restoreBoundary()
 	}
 }
 
@@ -1422,33 +1738,36 @@ func (h *Hub) applyQuotaUpdate(ev domain.SessionEvent, ts, now time.Time) {
 	if updatedMs <= 0 {
 		updatedMs = ts.UnixMilli()
 	}
-	scope := strings.TrimSpace(q.Scope)
-	if scope == "" {
-		scope = ev.Source
-	}
 	item := domain.QuotaItemView{
-		AccountID:     q.AccountID,
-		Account:       q.Account,
-		Provider:      q.Provider,
-		Source:        "模拟数据",
-		Models:        q.Models,
-		Shared:        q.Shared,
-		ID:            q.ID,
-		Name:          q.Name,
-		Scope:         scope,
-		ProviderKind:  q.ProviderKind,
-		Unit:          q.Unit,
-		Used:          q.Used,
-		Limit:         q.Limit,
-		Remaining:     q.Remaining,
-		Ratio:         q.Ratio,
-		ResetAtMs:     q.ResetAtMs,
-		WarnThreshold: warnT,
-		RedThreshold:  redT,
-		Status:        status,
-		ErrorMessage:  q.ErrorMessage,
-		UpdatedAtMs:   updatedMs,
+		ValueState:        q.ValueState,
+		AttemptState:      q.AttemptState,
+		ExpiresAtMs:       q.ExpiresAtMs,
+		LastAttemptAtMs:   q.LastAttemptAtMs,
+		ErrorCode:         q.ErrorCode,
+		ConsecutiveErrors: q.ConsecutiveErrors,
+		AccountID:         q.AccountID,
+		Account:           q.Account,
+		Provider:          q.Provider,
+		Source:            "模拟数据",
+		Models:            q.Models,
+		Shared:            q.Shared,
+		ID:                q.ID,
+		Name:              q.Name,
+		Scope:             "mock",
+		ProviderKind:      q.ProviderKind,
+		Unit:              q.Unit,
+		Used:              q.Used,
+		Limit:             q.Limit,
+		Remaining:         q.Remaining,
+		Ratio:             q.Ratio,
+		ResetAtMs:         q.ResetAtMs,
+		WarnThreshold:     warnT,
+		RedThreshold:      redT,
+		Status:            status,
+		ErrorMessage:      q.ErrorMessage,
+		UpdatedAtMs:       updatedMs,
 	}
+	item = domain.ApplyQuotaFreshness(item, now.UnixMilli())
 	h.nativeQuotas[item.ID] = item
 	if alert := h.alerts.EvaluateQuota(item, ev.SessionID, now); alert != nil {
 		h.sendAlert(*alert)
@@ -1471,7 +1790,33 @@ func (h *Hub) maybeAutoFollow(candidateID string, now time.Time) {
 	}
 }
 
+// 逐项记录最终状态，覆盖休眠跨级以及两次检查之间批次被替换的情形。
+func (h *Hub) inspectQuotaTimes(nowMs int64) bool {
+	changed := false
+	inspect := func(q *domain.QuotaItemView) {
+		next := domain.ApplyQuotaFreshness(*q, nowMs)
+		if q.Freshness != next.Freshness || q.ResetPassed != next.ResetPassed {
+			changed = true
+		}
+		*q = next
+	}
+	for _, sub := range h.cfg.Subscriptions {
+		for i := range sub.Pools {
+			inspect(&sub.Pools[i])
+		}
+	}
+	for i := range h.externalQuotas {
+		inspect(&h.externalQuotas[i])
+	}
+	for id, q := range h.nativeQuotas {
+		inspect(&q)
+		h.nativeQuotas[id] = q
+	}
+	return changed
+}
+
 func (h *Hub) evaluateTimers(now time.Time) {
+	quotaChanged := h.inspectQuotaTimes(now.UnixMilli())
 	changed := false
 	if !now.Before(h.pendingUntil) {
 		h.pendingSessionID = ""
@@ -1487,59 +1832,64 @@ func (h *Hub) evaluateTimers(now time.Time) {
 		}
 	}
 
-	for _, sess := range h.sessions {
-		if !h.isSessionHidden(sess.id) {
-			if previous.Sub(sess.updatedAt) < h.opts.IdleTimeout && now.Sub(sess.updatedAt) >= h.opts.IdleTimeout {
-				changed = true
-			}
-			if sess.id == h.activeSessionID {
-				for _, sub := range sess.subagents {
-					if !sub.archived && !sub.dismissed && sub.finishedAt.IsZero() && now.Sub(sub.startedAt)/time.Second != previous.Sub(sub.startedAt)/time.Second {
-						changed = true
-						break
+	for _, head := range h.sessions {
+		for sess := head; sess != nil; sess = sess.nextSource {
+			if !h.isSessionHidden(sess.id) {
+				if previous.Sub(sess.updatedAt) < h.opts.IdleTimeout && now.Sub(sess.updatedAt) >= h.opts.IdleTimeout {
+					changed = true
+				}
+				if sess.id == h.activeSessionID {
+					for _, sub := range sess.subagents {
+						if !sub.archived && !sub.dismissed && sub.finishedAt.IsZero() && now.Sub(sub.startedAt)/time.Second != previous.Sub(sub.startedAt)/time.Second {
+							changed = true
+							break
+						}
 					}
 				}
 			}
-		}
-		// 2. 启发式待审批检测（>8s 标记状态，>15s 推 1 次提醒）
-		for _, pt := range sess.pendingTools {
-			if pt.isSubagentLauncher {
-				continue
-			}
-			elapsed := now.Sub(pt.startedAt)
-			if !pt.markedWaiting && elapsed > h.opts.PermissionMarkAfter {
-				pt.markedWaiting = true
-				changed = true
-				if pt.subagentID != "" {
-					if sa, ok := sess.subagents[pt.subagentID]; ok && sa.status == domain.SubagentRunning {
-						sa.status = domain.SubagentWaitingPermission
-						sa.updatedAt = now
+			// 2. 启发式待审批检测（>8s 标记状态，>15s 推 1 次提醒）
+			for _, pt := range sess.pendingTools {
+				if pt.isSubagentLauncher {
+					continue
+				}
+				elapsed := now.Sub(pt.startedAt)
+				if !pt.markedWaiting && elapsed > h.opts.PermissionMarkAfter {
+					pt.markedWaiting = true
+					changed = true
+					if pt.subagentID != "" {
+						if sa, ok := sess.subagents[pt.subagentID]; ok && sa.status == domain.SubagentRunning {
+							sa.status = domain.SubagentWaitingPermission
+							sa.updatedAt = now
+						}
+					}
+				}
+				if !pt.alertedWaiting && elapsed > h.opts.PermissionAlertAfter {
+					pt.alertedWaiting = true
+					changed = true
+					if !h.isSessionHidden(sess.id) {
+						dispName, _, _ := h.resolveSessionName(sess)
+						h.sendAlert(h.alerts.BuildPermissionAlert(sess.id, dispName, pt.toolName, pt.summary, elapsed, now))
 					}
 				}
 			}
-			if !pt.alertedWaiting && elapsed > h.opts.PermissionAlertAfter {
-				pt.alertedWaiting = true
-				changed = true
-				if !h.isSessionHidden(sess.id) {
-					dispName, _, _ := h.resolveSessionName(sess)
-					h.sendAlert(h.alerts.BuildPermissionAlert(sess.id, dispName, pt.toolName, pt.summary, elapsed, now))
-				}
-			}
-		}
 
-		// 3. completed 状态子 Agent 30 秒后自动归档折叠；error 态永不自动归档
-		for _, sa := range sess.subagents {
-			if sa.archived || sa.dismissed {
-				continue
-			}
-			if sa.status == domain.SubagentCompleted && !sa.finishedAt.IsZero() && now.Sub(sa.finishedAt) >= h.opts.SubagentArchiveAfter {
-				sa.archived = true
-				changed = true
+			// 3. completed 状态子 Agent 30 秒后自动归档折叠；error 态永不自动归档
+			for _, sa := range sess.subagents {
+				if sa.archived || sa.dismissed {
+					continue
+				}
+				if sa.status == domain.SubagentCompleted && !sa.finishedAt.IsZero() && now.Sub(sa.finishedAt) >= h.opts.SubagentArchiveAfter {
+					sa.archived = true
+					changed = true
+				}
 			}
 		}
 	}
 
-	if changed {
+	if quotaChanged {
+		h.dirty = false
+		h.emitSnapshot()
+	} else if changed {
 		h.dirty = true
 	}
 }
@@ -1597,7 +1947,16 @@ func (h *Hub) buildSnapshot(now time.Time) domain.AppSnapshot {
 	cfgSummary := h.cfg.ToSummary()
 	cfgSummary.HiddenSessions = h.mergeHiddenSessionViews()
 
+	var rows []domain.RequestMetricView
+	if activeView != nil {
+		rows = activeView.Requests
+	}
+	if h.viewGeneration == 0 || h.viewSession != h.activeSessionID || !slices.Equal(h.viewRows, rows) {
+		h.viewGeneration++
+		h.viewSession, h.viewRows = h.activeSessionID, slices.Clone(rows)
+	}
 	snap := domain.AppSnapshot{
+		ViewGeneration:   h.viewGeneration,
 		GeneratedAtMs:    now.UnixMilli(),
 		ActiveSessionID:  h.activeSessionID,
 		Pinned:           h.pinned,
@@ -1696,61 +2055,9 @@ func (h *Hub) buildSessionView(sess *sessionRecord, now time.Time) domain.Sessio
 	level := domain.ClassifyContextLevel(ratio, h.cfg.WarnThreshold, h.cfg.RedThreshold)
 	cacheRate := domain.CalculateCacheHitRate(sess.currentInput, sess.currentCacheCreate, sess.currentCacheRead)
 
-	// 累计 Token 与费用：优先采用原生 cost-state（非未知模型时），否则按去重 message.id 估算
-	var totalIn, totalCC, totalCR, totalOut int64
-	for _, b := range sess.messageUsageByID {
-		totalIn += b.input
-		totalCC += b.cacheCreate
-		totalCR += b.cacheRead
-		totalOut += b.output
-	}
-	if sess.hasNativeCost {
-		if sess.nativeTotalInput > totalIn {
-			totalIn = sess.nativeTotalInput
-		}
-		if sess.nativeTotalOutput > totalOut {
-			totalOut = sess.nativeTotalOutput
-		}
-		if sess.nativeTotalCC > totalCC {
-			totalCC = sess.nativeTotalCC
-		}
-		if sess.nativeTotalCR > totalCR {
-			totalCR = sess.nativeTotalCR
-		}
-	}
-
-	// 构建逐条请求明细（含子 Agent 请求），使用自定义单价表优先计算每条费用与去首字吐字速率
+	totals, costUSD, hasCost := sessionTotals(sess, h.cfg.CustomPricing)
 	reqViews := h.buildSessionRequests(sess)
 	speedSummary := domain.ComputeSpeedSummary(reqViews)
-
-	// 累计费用：结合自定义单价表与逐条请求（含子 Agent）汇总；无自定义覆盖且无逐条请求时沿用原生 cost-state
-	var costUSD float64
-	hasCost := false
-	var reqCostSum float64
-	reqHasCost := false
-	for _, r := range reqViews {
-		if r.HasCost {
-			reqCostSum += r.CostUSD
-			reqHasCost = true
-		}
-	}
-	_, customMatchedMain := domain.ResolveModelPricing(sess.model, h.cfg.CustomPricing)
-	if len(h.cfg.CustomPricing) > 0 && reqHasCost {
-		costUSD = reqCostSum
-		hasCost = true
-	} else if sess.hasNativeCost && !sess.nativeUnknownCost && (spec.HasCost || customMatchedMain) && !reqHasCost {
-		costUSD = sess.nativeCostUSD
-		hasCost = true
-	} else if reqHasCost {
-		costUSD = reqCostSum
-		if sess.hasNativeCost && !sess.nativeUnknownCost && spec.HasCost && sess.nativeCostUSD > costUSD && len(h.cfg.CustomPricing) == 0 {
-			costUSD = sess.nativeCostUSD
-		}
-		hasCost = true
-	} else if est, ok := domain.EstimateCostUSDWithRules(sess.model, h.cfg.CustomPricing, totalIn, totalCC, totalCR, totalOut); ok {
-		costUSD = est
-		hasCost = true
-	}
 
 	activeSubs := make([]domain.SubagentView, 0)
 	archivedSubs := make([]domain.SubagentView, 0)
@@ -1813,6 +2120,7 @@ func (h *Hub) buildSessionView(sess *sessionRecord, now time.Time) domain.Sessio
 
 	dispName, defName, hasCustom := h.resolveSessionName(sess)
 	return domain.SessionView{
+		AdapterKind: sess.adapterKind, SourceID: sess.sourceID, IsMock: sess.isMock, SourceKind: domain.SourceKindForAdapter(sess.adapterKind),
 		ID:            sess.id,
 		Source:        sess.source,
 		Name:          dispName,
@@ -1831,10 +2139,11 @@ func (h *Hub) buildSessionView(sess *sessionRecord, now time.Time) domain.Sessio
 			Level:                    level,
 			WarnThreshold:            h.cfg.WarnThreshold,
 			RedThreshold:             h.cfg.RedThreshold,
-			TotalInputTokens:         totalIn,
-			TotalOutputTokens:        totalOut,
-			TotalCacheCreationTokens: totalCC,
-			TotalCacheReadTokens:     totalCR,
+			TokensSaturated:          totals.count() > domain.MaxExactTokens,
+			TotalInputTokens:         min(totals.input, domain.MaxExactTokens),
+			TotalOutputTokens:        min(totals.output, domain.MaxExactTokens),
+			TotalCacheCreationTokens: min(totals.cacheCreate, domain.MaxExactTokens),
+			TotalCacheReadTokens:     min(totals.cacheRead, domain.MaxExactTokens),
 			CacheHitRate:             cacheRate,
 			EstimatedCostUSD:         costUSD,
 			HasCost:                  hasCost,
@@ -1852,19 +2161,28 @@ func (h *Hub) buildSessionView(sess *sessionRecord, now time.Time) domain.Sessio
 }
 
 func (h *Hub) buildSessionRequests(sess *sessionRecord) []domain.RequestMetricView {
-	if len(sess.requestOrder) == 0 {
-		return []domain.RequestMetricView{}
+	type candidate struct {
+		part *sessionRecord
+		key  requestKey
+		rec  *requestMetricRecord
 	}
-	out := make([]domain.RequestMetricView, 0, len(sess.requestOrder))
-	for _, id := range sess.requestOrder {
-		rec, ok := sess.requestsByID[id]
-		if !ok {
-			continue
+	var rows []candidate
+	for part := sess; part != nil; part = part.nextSource {
+		for _, key := range part.requestOrder {
+			rows = append(rows, candidate{part, key, part.requestsByID[key]})
 		}
-		model := rec.model
-		if model == "" && !rec.isSubagent {
-			model = sess.model
-		}
+	}
+	if sess.nextSource != nil {
+		slices.SortFunc(rows, func(a, b candidate) int {
+			return a.key.order(a.rec.timestamp).Compare(b.key.order(b.rec.timestamp))
+		})
+	}
+	rows = rows[max(0, len(rows)-defaultMaxRequestEntries):]
+	out := make([]domain.RequestMetricView, 0, len(rows))
+	for _, row := range rows {
+		sess, id, rec := row.part, row.key, row.rec
+		usage := sess.requestUsage[id.id]
+		model := usage.billingModel(rec.model, sess, rec.isSubagent)
 		subName := rec.subagentName
 		if subName == "" && rec.subagentID != "" {
 			subName = h.subagentName(sess, rec.subagentID)
@@ -1879,7 +2197,14 @@ func (h *Hub) buildSessionRequests(sess *sessionRecord) []domain.RequestMetricVi
 		)
 		tps, tpsApprox := domain.CalculateTokensPerSec(rec.outputTokens, rec.totalDurationMs, rec.ttftMs, rec.ttftApproximate)
 		dispName, _, _ := h.resolveSessionName(sess)
-		out = append(out, domain.RequestMetricView{
+		view := domain.RequestMetricView{
+			EstimatedDuration: rec.estimatedDuration,
+			EstimatedEnd:      usage.estimatedEnd,
+			UsageAt:           usage.usageAt,
+			InferredModel:     usage.inferred || rec.model == "" && model != "",
+			InclusiveInput:    usage.inclusive,
+			CompletedAt:       rec.timestamp,
+			SourceInstanceID:  sess.instance, SourceRoot: rec.sourceRoot, AdapterKind: id.kind, SourceID: id.sourceID, SourceKind: domain.SourceKindForAdapter(id.kind), IsMock: rec.isMock, ErrorCategory: rec.errorCategory,
 			ID:                  rec.id,
 			SessionID:           sess.id,
 			SessionName:         dispName,
@@ -1904,7 +2229,9 @@ func (h *Hub) buildSessionRequests(sess *sessionRecord) []domain.RequestMetricVi
 			HasCost:             hasCost,
 			Status:              rec.status,
 			ErrorSummary:        rec.errorSummary,
-		})
+		}
+		view.RowKey = view.ViewKey()
+		out = append(out, view)
 	}
 	return out
 }
@@ -1922,10 +2249,7 @@ func (h *Hub) collectRequests(sessionID string) []domain.RequestMetricView {
 		all = append(all, h.buildSessionRequests(sess)...)
 	}
 	sort.Slice(all, func(i, j int) bool {
-		if all[i].TimestampMs != all[j].TimestampMs {
-			return all[i].TimestampMs > all[j].TimestampMs
-		}
-		return all[i].ID < all[j].ID
+		return all[i].Order().Compare(all[j].Order()) > 0
 	})
 	return all
 }
@@ -1949,17 +2273,25 @@ func (h *Hub) buildQuotaList(now time.Time) []domain.QuotaItemView {
 		merged = append(merged, q)
 	}
 	sort.Slice(merged[start:], func(i, j int) bool { return merged[start+i].ID < merged[start+j].ID })
-	for i := range merged {
-		q := &merged[i]
-		if q.ResetAtMs > 0 && now.UnixMilli() >= q.ResetAtMs || q.ExpiresAtMs > 0 && now.UnixMilli() >= q.ExpiresAtMs {
+	for i, item := range merged {
+		q := domain.ApplyQuotaFreshness(item, now.UnixMilli())
+		if q.Freshness == domain.QuotaFreshnessExpired {
 			q.Status = "stale"
+		}
+		if q.ValueState == domain.QuotaValueMissing {
 			q.Used, q.Limit, q.Remaining, q.Ratio = 0, 0, 0, 0
 		}
+		merged[i] = q
 	}
 	return merged
 }
 
 func (h *Hub) appendLog(sess *sessionRecord, entry domain.LogEntry) {
+	entry.AdapterKind, entry.SourceID, entry.IsMock = sess.adapterKind, sess.sourceID, sess.isMock
+	entry.SourceKind = domain.SourceKindForAdapter(sess.adapterKind)
+	if (entry.IsError || entry.Kind == "error") && entry.ErrorCategory == "" {
+		entry.ErrorCategory = errcluster.Classify(errcluster.Input{IsError: true, Kind: entry.Kind, ToolName: entry.ToolName, Summary: entry.Summary})
+	}
 	sess.logs = append(sess.logs, entry)
 	if len(sess.logs) > defaultMaxLogEntries {
 		sess.logs = sess.logs[len(sess.logs)-defaultMaxLogEntries:]
@@ -1993,7 +2325,7 @@ func (h *Hub) resolveSessionName(sess *sessionRecord) (displayName, defaultName 
 		}
 	}
 	var alias string
-	if sess.source == "mock" {
+	if sess.isMock {
 		alias = h.mockAliases[sess.id]
 	} else {
 		alias = h.cfg.SessionAliases[sess.id]
@@ -2005,18 +2337,18 @@ func (h *Hub) resolveSessionName(sess *sessionRecord) (displayName, defaultName 
 	return defaultName, defaultName, false
 }
 
-func (h *Hub) getHiddenRecord(sessionID string) (rec config.HiddenSessionRecord, hidden bool, isMock bool) {
-	if r, ok := h.mockHidden[sessionID]; ok {
-		return r, true, true
+func (h *Hub) getHiddenRecord(sessionID string, isMock bool) (config.HiddenSessionRecord, bool) {
+	records := h.cfg.HiddenSessions
+	if isMock {
+		records = h.mockHidden
 	}
-	if r, ok := h.cfg.HiddenSessions[sessionID]; ok {
-		return r, true, false
-	}
-	return config.HiddenSessionRecord{}, false, false
+	rec, hidden := records[sessionID]
+	return rec, hidden
 }
 
 func (h *Hub) isSessionHidden(sessionID string) bool {
-	_, hidden, _ := h.getHiddenRecord(sessionID)
+	sess := h.sessions[sessionID]
+	_, hidden := h.getHiddenRecord(sessionID, sess != nil && sess.isMock)
 	return hidden
 }
 
@@ -2089,7 +2421,7 @@ func (h *Hub) pickMostRecentVisibleSessionID() string {
 }
 
 func (h *Hub) sendAlert(alert domain.AlertEvent) {
-	if h.alertsOut == nil {
+	if h.alertsOut == nil || h.cfg.PrivacyMode || h.cfg.DND {
 		return
 	}
 	select {

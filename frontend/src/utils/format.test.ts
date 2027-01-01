@@ -8,12 +8,22 @@ import {
   formatDuration,
   formatLatencyMs,
   formatPercent,
+  formatResetCountdown,
   formatTokPerSec,
   formatTokens,
   getContextLevelStyles,
 } from './format';
 
 describe('format 工具函数', () => {
+  it('重置窗口精确区分未知、未来与已过边界', () => {
+    expect(formatResetCountdown(undefined, 1000)).toBe('重置时间未知');
+    expect(formatResetCountdown(0, 1000)).toBe('重置时间未知');
+    expect(formatResetCountdown(1001, 1000)).toBe('1s 后重置');
+    expect(formatResetCountdown(61000, 1000)).toBe('1m 后重置');
+    expect(formatResetCountdown(1000, 1000)).toBe('重置窗口已过 · 待刷新');
+    expect(formatResetCountdown(999, 1000)).toBe('重置窗口已过 · 待刷新');
+  });
+
   it('正确格式化 Token、百分比、费用与耗时', () => {
     expect(formatTokens(0)).toBe('0');
     expect(formatTokens(1500)).toBe('1.5K');
@@ -50,6 +60,13 @@ describe('format 工具函数', () => {
     expect(filterLogs(logs, 'tools', null).map((x) => x.id)).toEqual(['2', '3']);
     expect(filterLogs(logs, 'errors', null).map((x) => x.id)).toEqual(['3', '4']);
     expect(filterLogs(logs, 'errors', 'sub-1').map((x) => x.id)).toEqual(['3']);
+  });
+
+  it.each(['=SUM(A1)', '+1', '-1', '@cmd', '\tcmd', '\rcmd'])('转义公式前缀 %j 与 RFC-4180 特殊字符', (source) => {
+    const csv = buildRequestsCSV([{ source, sessionName: 'a,"b"\nc', inputTokens: -1 } as RequestMetricView],
+      { hideCost: true, privacyMode: false });
+    expect(csv).toContain(`\r\n,${source.startsWith('\r') ? `"'${source}"` : `'${source}`},"a,""b""\nc"`);
+    expect(csv).toContain(',-1,');
   });
 
   it('正确格式化多币种费用、近似速度与隐私脱敏 CSV 导出', () => {

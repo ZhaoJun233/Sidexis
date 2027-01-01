@@ -11,11 +11,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/ZhaoJun233/sidexis/internal/domain"
+	"github.com/ZhaoJun233/sidexis/internal/errcluster"
 	"github.com/ZhaoJun233/sidexis/internal/ingestion"
 )
 
@@ -193,18 +195,70 @@ func (a *Adapter) consumeFile(
 	}
 }
 
-// RolloutTracker 维护单个 Codex rollout 文件的步骤时间戳与 response_id 1:1 去重状态
+// RolloutTracker 维护单文件的回合、步骤时间与请求去重状态。
 type RolloutTracker struct {
-	currentModel  string
-	lastStepTime  time.Time
-	lastRequestID string
-	seenResponses map[string]*domain.RequestMetricPayload
+	currentModel     string // 仅在没有可信回合时使用的缺时刻初值
+	lastStepTime     time.Time
+	lastRequestID    string
+	sessionID        string
+	inputs           map[string]domain.InputAllocation
+	cumulative       domain.InputAllocation
+	cumulativeAt     time.Time
+	cumulativeOutput int64
+	seenResponses    map[string]*domain.RequestMetricPayload
+	modelHistory     domain.TurnModels
 }
 
 // NewRolloutTracker 创建单文件 Codex 耗时与去重追踪器
 func NewRolloutTracker() *RolloutTracker {
 	return &RolloutTracker{
+		inputs:        make(map[string]domain.InputAllocation),
 		seenResponses: make(map[string]*domain.RequestMetricPayload),
+	}
+}
+
+func (t *RolloutTracker) advanceStep(at time.Time) {
+	if t != nil && at.After(t.lastStepTime) {
+		t.lastStepTime = at
+	}
+}
+
+func (t *RolloutTracker) rememberTurn(model string, at time.Time) {
+	if t == nil {
+		return
+	}
+	t.advanceStep(at)
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	if at.IsZero() {
+		if len(t.modelHistory) == 0 {
+			t.currentModel = model
+		}
+		return
+	}
+	t.modelHistory.Record(at, model)
+}
+
+func (t *RolloutTracker) modelAt(at time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.modelHistory.At(at, t.currentModel)
+}
+
+// 终态可补缺省模型，但只能按同号计量时刻查找回合，不能借用完成时的模型。
+func (t *RolloutTracker) resolveUsage(m *domain.RequestMetricPayload) {
+	if t == nil || m.Model != "" && !m.InferredModel {
+		return
+	}
+	if prev := t.seenResponses[m.RequestID]; m.UsageAt.IsZero() && prev != nil {
+		m.UsageAt = prev.UsageAt
+	}
+	if !m.UsageAt.IsZero() {
+		m.Model = t.modelAt(m.UsageAt)
+		m.InferredModel = m.Model != ""
 	}
 }
 
@@ -221,6 +275,14 @@ func ParseRolloutLine(line []byte, sourceName, fallbackSID, logPath string, fall
 
 // ParseRolloutLineWithTracker 结合单文件追踪器解析 Codex rollout JSONL（支持 rate_limits、token_usage_record 1:1 去重与 task_complete TTFT）
 func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath string, fallbackTime time.Time, tracker *RolloutTracker) ([]domain.SessionEvent, string) {
+	events, sid := parseRollout(line, sourceName, fallbackSID, logPath, fallbackTime, tracker)
+	for i := range events {
+		events[i].SetAdapterIdentity("codex", "")
+	}
+	return events, sid
+}
+
+func parseRollout(line []byte, sourceName, fallbackSID, logPath string, fallbackTime time.Time, tracker *RolloutTracker) ([]domain.SessionEvent, string) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
 		return nil, ""
@@ -229,9 +291,11 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 	if err := json.Unmarshal(trimmed, &row); err != nil {
 		return nil, ""
 	}
+	var originalTime time.Time
 	ts := fallbackTime
 	if row.Timestamp != "" {
 		if parsed, err := time.Parse(time.RFC3339Nano, row.Timestamp); err == nil {
+			originalTime = parsed
 			ts = parsed
 		}
 	}
@@ -264,10 +328,11 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 			projName = filepath.Base(p.CWD)
 		}
 		if tracker != nil {
-			if strings.TrimSpace(p.Model) != "" {
-				tracker.currentModel = strings.TrimSpace(p.Model)
+			if tracker.sessionID != "" && tracker.sessionID != sid {
+				*tracker = *NewRolloutTracker()
 			}
-			tracker.lastStepTime = ts
+			tracker.sessionID = sid
+			tracker.rememberTurn(p.Model, originalTime)
 		}
 		events := []domain.SessionEvent{
 			{
@@ -277,12 +342,13 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 				Type:      domain.EventSessionMeta,
 				Timestamp: ts,
 				Meta: &domain.SessionMetaPayload{
-					Name:        projName,
-					ProjectName: projName,
-					ProjectPath: p.CWD,
-					LogPath:     logPath,
-					Model:       strings.TrimSpace(p.Model),
-					StartedAt:   ts,
+					Name:               projName,
+					ProjectName:        projName,
+					ProjectPath:        p.CWD,
+					LogPath:            logPath,
+					ModelTimeEstimated: originalTime.IsZero(),
+					Model:              strings.TrimSpace(p.Model),
+					StartedAt:          ts,
 				},
 			},
 		}
@@ -294,8 +360,9 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 				Type:      domain.EventCostState,
 				Timestamp: ts,
 				CostState: &domain.CostStatePayload{
-					Model:         strings.TrimSpace(p.Model),
-					ContextWindow: p.ContextWindow,
+					ModelTimeEstimated: originalTime.IsZero(),
+					Model:              strings.TrimSpace(p.Model),
+					ContextWindow:      p.ContextWindow,
 				},
 			})
 		}
@@ -312,12 +379,7 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 		if p.CWD == "" && p.Model == "" {
 			return nil, ""
 		}
-		if tracker != nil {
-			if strings.TrimSpace(p.Model) != "" {
-				tracker.currentModel = strings.TrimSpace(p.Model)
-			}
-			tracker.lastStepTime = ts
-		}
+		tracker.rememberTurn(p.Model, originalTime)
 		projName := ""
 		if p.CWD != "" {
 			projName = filepath.Base(p.CWD)
@@ -330,28 +392,32 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 				Type:      domain.EventSessionMeta,
 				Timestamp: ts,
 				Meta: &domain.SessionMetaPayload{
-					Name:        projName,
-					ProjectName: projName,
-					ProjectPath: p.CWD,
-					LogPath:     logPath,
-					Model:       strings.TrimSpace(p.Model),
+					Name:               projName,
+					ProjectName:        projName,
+					ProjectPath:        p.CWD,
+					LogPath:            logPath,
+					ModelTimeEstimated: originalTime.IsZero(),
+					Model:              strings.TrimSpace(p.Model),
 				},
 			},
 		}, ""
 
 	case "token_usage_record":
 		// Codex 单次 LLM API 调用记录，严格按 response_id 做 1:1 去重
-		return parseCodexTokenUsageRecord(row.Payload, sourceName, fallbackSID, ts, tracker), ""
+		return parseCodexTokenUsageRecord(row.Payload, sourceName, fallbackSID, ts, originalTime.IsZero(), tracker), ""
 
 	case "event_msg":
 		var p struct {
-			Type               string `json:"type"`
-			ModelContextWindow int    `json:"model_context_window"`
-			Message            string `json:"message"`
-			TimeToFirstTokenMs int64  `json:"time_to_first_token_ms"`
-			DurationMs         int64  `json:"duration_ms"`
-			ResponseID         string `json:"response_id"`
-			Model              string `json:"model"`
+			Type               string          `json:"type"`
+			ModelContextWindow int             `json:"model_context_window"`
+			Error              json.RawMessage `json:"error"`
+			StatusCode         json.RawMessage `json:"status_code"`
+			StatusCamel        json.RawMessage `json:"statusCode"`
+			Message            string          `json:"message"`
+			TimeToFirstTokenMs int64           `json:"time_to_first_token_ms"`
+			DurationMs         int64           `json:"duration_ms"`
+			ResponseID         string          `json:"response_id"`
+			Model              string          `json:"model"`
 			RateLimits         *struct {
 				Primary   *rawCodexRateLimitWindow `json:"primary"`
 				Secondary *rawCodexRateLimitWindow `json:"secondary"`
@@ -380,8 +446,29 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 			return nil, ""
 		}
 		switch p.Type {
+		case "error":
+			status, code, summary := codexStatus("error", p.Error, p.StatusCode, p.StatusCamel)
+			if summary == "" {
+				summary = domain.ErrorSummary(strings.TrimSpace(p.Message))
+				if domain.IsRateLimit(code, summary) {
+					status = "rate_limited"
+				}
+			}
+			ev := domain.SessionEvent{ID: fmt.Sprintf("codex-error-%s-%d", fallbackSID, ts.UnixNano()), Source: sourceName, SessionID: fallbackSID, Timestamp: ts, Type: domain.EventError, Error: &domain.ErrorPayload{HTTPCode: code, Message: summary}}
+			if strings.TrimSpace(p.ResponseID) == "" {
+				return []domain.SessionEvent{ev}, ""
+			}
+			model := strings.TrimSpace(p.Model)
+			if model == "" {
+				model = tracker.modelAt(ts)
+			}
+			metric := domain.SessionEvent{ID: ev.ID + "-metric", Source: sourceName, SessionID: fallbackSID, Timestamp: ts, Type: domain.EventRequestMetric, RequestMetric: &domain.RequestMetricPayload{InclusiveInput: true, InferredModel: strings.TrimSpace(p.Model) == "" && model != "", RequestID: strings.TrimSpace(p.ResponseID), Model: model, CompletedAt: ts, TotalDurationMs: p.DurationMs, Status: status, HTTPCode: code, ErrorSummary: summary}}
+			metric.RequestMetric.ModelTimeEstimated = originalTime.IsZero()
+			metric.RequestMetric.EstimatedEnd = originalTime.IsZero()
+			tracker.resolveUsage(metric.RequestMetric)
+			return []domain.SessionEvent{ev, metric}, ""
 		case "token_usage_record":
-			return parseCodexTokenUsageRecord(row.Payload, sourceName, fallbackSID, ts, tracker), ""
+			return parseCodexTokenUsageRecord(row.Payload, sourceName, fallbackSID, ts, originalTime.IsZero(), tracker), ""
 
 		case "token_count":
 			var events []domain.SessionEvent
@@ -403,68 +490,73 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 				}
 			}
 
-			if p.Info == nil || p.Info.LastTokenUsage == nil {
+			if p.Info == nil {
 				return events, ""
 			}
-			u := p.Info.LastTokenUsage
-			// Codex 的 input_tokens 包含 cached_input_tokens，拆分非缓存新输入避免重复累加
-			nonCachedIn := u.InputTokens - u.CachedInputTokens - u.CacheWriteInputTokens
-			if nonCachedIn < 0 {
-				nonCachedIn = 0
-			}
-			events = append(events, domain.SessionEvent{
-				ID:        fmt.Sprintf("codex-tok-%s-%d", fallbackSID, ts.UnixNano()),
-				Source:    sourceName,
-				SessionID: fallbackSID,
-				Type:      domain.EventTokenUsage,
-				Timestamp: ts,
-				TokenUsage: &domain.TokenUsagePayload{
-					MessageID:           fmt.Sprintf("codex-msg-%d", ts.UnixNano()),
-					InputTokens:         nonCachedIn,
-					CacheCreationTokens: u.CacheWriteInputTokens,
-					CacheReadTokens:     u.CachedInputTokens,
-					OutputTokens:        u.OutputTokens,
-					NativeContextWindow: p.Info.ModelContextWindow,
-				},
-			})
-			if p.Info.TotalTokenUsage != nil {
-				t := p.Info.TotalTokenUsage
-				totNonCached := t.InputTokens - t.CachedInputTokens - t.CacheWriteInputTokens
-				if totNonCached < 0 {
-					totNonCached = 0
+			// 有累计时末笔只更新当前水位；时间戳变化不是另一笔消费。
+			if u := p.Info.LastTokenUsage; u != nil {
+				input, read, write := (domain.InputAllocation{Total: u.InputTokens, Read: u.CachedInputTokens, Write: u.CacheWriteInputTokens}).Split()
+				var message string
+				if p.Info.TotalTokenUsage == nil {
+					message = strings.TrimSpace(p.ResponseID)
+					if message == "" {
+						message = fmt.Sprintf("codex-msg-%d", ts.UnixNano())
+					}
 				}
 				events = append(events, domain.SessionEvent{
-					ID:        fmt.Sprintf("codex-tot-%s-%d", fallbackSID, ts.UnixNano()),
-					Source:    sourceName,
-					SessionID: fallbackSID,
-					Type:      domain.EventCostState,
-					Timestamp: ts,
-					CostState: &domain.CostStatePayload{
-						ContextWindow:       p.Info.ModelContextWindow,
-						InputTokens:         totNonCached,
-						CacheCreationTokens: t.CacheWriteInputTokens,
-						CacheReadTokens:     t.CachedInputTokens,
-						OutputTokens:        t.OutputTokens,
-					},
+					ID: fmt.Sprintf("codex-tok-%s-%d", fallbackSID, ts.UnixNano()), Source: sourceName, SessionID: fallbackSID,
+					Type: domain.EventTokenUsage, Timestamp: ts,
+					TokenUsage: &domain.TokenUsagePayload{ModelTimeEstimated: originalTime.IsZero(), InclusiveInput: true, MessageID: message, Model: p.Model, InputTokens: input, CacheCreationTokens: write,
+						CacheReadTokens: read, OutputTokens: max(0, u.OutputTokens), NativeContextWindow: p.Info.ModelContextWindow},
+				})
+			}
+			if t := p.Info.TotalTokenUsage; t != nil {
+				// 同代累计回退或重放不新增消费，换会话或文件重建追踪器。
+				observed := domain.InputAllocation{Total: t.InputTokens, Read: t.CachedInputTokens, Write: t.CacheWriteInputTokens}
+				output := max(0, t.OutputTokens)
+				if tracker != nil && (tracker.cumulativeAt.IsZero() || !originalTime.Before(tracker.cumulativeAt)) {
+					// 估时初值不能垫高首次可信累计，旧行也不能污染下一次同代合并。
+					if tracker.cumulativeAt.IsZero() && !originalTime.IsZero() {
+						tracker.cumulative, tracker.cumulativeOutput = domain.InputAllocation{}, 0
+					}
+					tracker.cumulativeAt = originalTime
+					if observed.Total >= tracker.cumulative.Total {
+						tracker.cumulative = tracker.cumulative.Merge(observed)
+					}
+					observed = tracker.cumulative
+					tracker.cumulativeOutput = max(tracker.cumulativeOutput, output)
+					output = tracker.cumulativeOutput
+				}
+				input, read, write := observed.Split()
+				events = append(events, domain.SessionEvent{
+					ID: fmt.Sprintf("codex-tot-%s-%d", fallbackSID, ts.UnixNano()), Source: sourceName, SessionID: fallbackSID,
+					Type: domain.EventCostState, Timestamp: ts,
+					CostState: &domain.CostStatePayload{ModelTimeEstimated: originalTime.IsZero(), InclusiveInput: true, Model: p.Model, ContextWindow: p.Info.ModelContextWindow,
+						InputTokens: input, CacheCreationTokens: write, CacheReadTokens: read, OutputTokens: output},
 				})
 			}
 			return events, ""
 
 		case "task_complete":
-			// 结合 task_complete.time_to_first_token_ms 补齐最近一次请求的精确 TTFT
-			if tracker != nil && p.TimeToFirstTokenMs > 0 {
+			// 同号完成事件可补齐实测耗时；无请求号时只沿用原有首字回填规则。
+			if tracker != nil && (p.TimeToFirstTokenMs > 0 || p.DurationMs > 0 && strings.TrimSpace(p.ResponseID) != "") {
 				targetID := strings.TrimSpace(p.ResponseID)
 				if targetID == "" {
 					targetID = tracker.lastRequestID
 				}
 				if targetID != "" {
 					if rec, ok := tracker.seenResponses[targetID]; ok {
-						rec.TTFTMs = p.TimeToFirstTokenMs
-						rec.TTFTApproximate = false
-						if p.DurationMs > 0 && rec.TotalDurationMs <= 0 {
-							rec.TotalDurationMs = p.DurationMs
+						if p.TimeToFirstTokenMs > 0 {
+							rec.TTFTMs = p.TimeToFirstTokenMs
+							rec.TTFTApproximate = false
+						}
+						if p.DurationMs > 0 && (rec.TotalDurationMs <= 0 || rec.EstimatedDuration) {
+							rec.TotalDurationMs, rec.EstimatedDuration = p.DurationMs, false
 						}
 						copied := *rec
+						copied.ModelInherited = true
+						copied.ModelTimeEstimated = rec.EstimatedEnd
+						tracker.resolveUsage(&copied)
 						return []domain.SessionEvent{
 							{
 								ID:            fmt.Sprintf("codex-ttft-%s-%d", targetID, ts.UnixNano()),
@@ -480,9 +572,7 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 			}
 
 		case "task_started":
-			if tracker != nil {
-				tracker.lastStepTime = ts
-			}
+			tracker.advanceStep(originalTime)
 			if p.ModelContextWindow > 0 {
 				return []domain.SessionEvent{
 					{
@@ -492,15 +582,14 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 						Type:      domain.EventCostState,
 						Timestamp: ts,
 						CostState: &domain.CostStatePayload{
-							ContextWindow: p.ModelContextWindow,
+							ModelTimeEstimated: originalTime.IsZero(),
+							ContextWindow:      p.ModelContextWindow,
 						},
 					},
 				}, ""
 			}
 		case "user_message":
-			if tracker != nil {
-				tracker.lastStepTime = ts
-			}
+			tracker.advanceStep(originalTime)
 			if text := strings.TrimSpace(p.Message); text != "" {
 				return []domain.SessionEvent{
 					{
@@ -525,6 +614,8 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 			CallID    string          `json:"call_id"`
 			Arguments string          `json:"arguments"`
 			Input     string          `json:"input"`
+			IsError   bool            `json:"is_error"`
+			ExitCode  int             `json:"exit_code"`
 			Output    string          `json:"output"`
 			Content   json.RawMessage `json:"content"`
 		}
@@ -572,6 +663,7 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 					ToolResult: &domain.ToolResultPayload{
 						ToolUseID: p.CallID,
 						Summary:   summary,
+						IsError:   p.IsError || p.ExitCode != 0,
 						RawOutput: p.Output,
 					},
 				},
@@ -604,7 +696,7 @@ func ParseRolloutLineWithTracker(line []byte, sourceName, fallbackSID, logPath s
 				SessionID: fallbackSID,
 				Type:      domain.EventCompact,
 				Timestamp: ts,
-				Compact:   &domain.CompactPayload{Summary: "Codex 会话上下文已压缩"},
+				Compact:   &domain.CompactPayload{TimeEstimated: originalTime.IsZero(), Summary: "Codex 会话上下文已压缩"},
 			},
 		}, ""
 	}
@@ -766,19 +858,73 @@ func parseCodexResetTime(raw json.RawMessage) time.Time {
 	return time.Time{}
 }
 
-// parseCodexTokenUsageRecord 解析 token_usage_record 并按 response_id 做 1:1 去重
-func parseCodexTokenUsageRecord(raw json.RawMessage, sourceName, sessionID string, ts time.Time, tracker *RolloutTracker) []domain.SessionEvent {
+func codexStatus(status string, raw json.RawMessage, codes ...json.RawMessage) (string, int, string) {
+	status = strings.ToLower(strings.TrimSpace(status))
+	switch status {
+	case "ok", "success", "completed", "succeeded":
+		return "ok", 0, ""
+	}
+	var summary string
+	if len(raw) > 0 && raw[0] == '{' {
+		var failure struct {
+			Message, Type            string
+			Code, Status, StatusCode json.RawMessage
+			Snake                    json.RawMessage `json:"status_code"`
+		}
+		if json.Unmarshal(raw, &failure) == nil {
+			summary = failure.Message
+			if summary == "" {
+				summary = failure.Type
+			}
+			codes = append(codes, failure.Status, failure.StatusCode, failure.Snake)
+			var tag string
+			if json.Unmarshal(failure.Code, &tag) == nil && tag != "" {
+				summary = tag + " " + summary
+			}
+		}
+	} else if len(raw) > 0 && raw[0] == '"' {
+		if json.Unmarshal(raw, &summary) != nil {
+			summary = ""
+		}
+	}
+	summary = domain.ErrorSummary(strings.TrimSpace(summary))
+	var code int
+	for _, v := range codes {
+		var n int
+		if json.Unmarshal(bytes.Trim(v, `"`), &n) == nil && n >= 400 && n < 600 {
+			code = n
+			break
+		}
+	}
+	if status == "rate_limited" {
+		return status, code, summary
+	}
+	if code > 0 || summary != "" || status == "error" || status == "failed" || status == "failure" {
+		if domain.IsRateLimit(code, summary) {
+			return "rate_limited", code, summary
+		}
+		return "error", code, summary
+	}
+	if status == "" {
+		return "ok", 0, ""
+	}
+	return "unknown", 0, ""
+}
+
+func parseCodexTokenUsageRecord(raw json.RawMessage, sourceName, sessionID string, ts time.Time, estimated bool, tracker *RolloutTracker) []domain.SessionEvent {
 	var rec struct {
-		ResponseID            string `json:"response_id"`
-		Model                 string `json:"model"`
-		InputTokens           int64  `json:"input_tokens"`
-		CachedInputTokens     int64  `json:"cached_input_tokens"`
-		CacheWriteInputTokens int64  `json:"cache_write_input_tokens"`
-		OutputTokens          int64  `json:"output_tokens"`
-		DurationMs            int64  `json:"duration_ms"`
-		TimeToFirstTokenMs    int64  `json:"time_to_first_token_ms"`
-		Status                string `json:"status"`
-		Error                 string `json:"error"`
+		ResponseID            string          `json:"response_id"`
+		Model                 string          `json:"model"`
+		InputTokens           int64           `json:"input_tokens"`
+		CachedInputTokens     int64           `json:"cached_input_tokens"`
+		CacheWriteInputTokens int64           `json:"cache_write_input_tokens"`
+		OutputTokens          int64           `json:"output_tokens"`
+		DurationMs            int64           `json:"duration_ms"`
+		TimeToFirstTokenMs    int64           `json:"time_to_first_token_ms"`
+		Status                string          `json:"status"`
+		StatusCode            json.RawMessage `json:"status_code"`
+		StatusCamel           json.RawMessage `json:"statusCode"`
+		Error                 json.RawMessage `json:"error"`
 		Usage                 *struct {
 			InputTokens           int64 `json:"input_tokens"`
 			CachedInputTokens     int64 `json:"cached_input_tokens"`
@@ -808,23 +954,20 @@ func parseCodexTokenUsageRecord(raw json.RawMessage, sourceName, sessionID strin
 			outTok = rec.Usage.OutputTokens
 		}
 	}
-	nonCachedIn := inTok - crTok - ccTok
-	if nonCachedIn < 0 {
-		nonCachedIn = 0
-	}
+	input := domain.InputAllocation{Total: inTok, Read: crTok, Write: ccTok}
 
 	reqID := strings.TrimSpace(rec.ResponseID)
 	if reqID == "" {
 		reqID = fmt.Sprintf("codex-resp-%d", ts.UnixNano())
 	}
 	model := strings.TrimSpace(rec.Model)
-	if model == "" && tracker != nil {
-		model = tracker.currentModel
+	if model == "" {
+		model = tracker.modelAt(ts)
 	}
 
 	durMs := rec.DurationMs
 	var startedAt time.Time
-	if durMs <= 0 && tracker != nil && !tracker.lastStepTime.IsZero() && ts.After(tracker.lastStepTime) {
+	if !estimated && durMs <= 0 && tracker != nil && !tracker.lastStepTime.IsZero() && ts.After(tracker.lastStepTime) {
 		delta := ts.Sub(tracker.lastStepTime).Milliseconds()
 		// 仅在合理单步区间内（<= 10 分钟）使用上下文步骤时间戳反推单步耗时
 		if delta > 0 && delta <= 10*60*1000 {
@@ -832,27 +975,35 @@ func parseCodexTokenUsageRecord(raw json.RawMessage, sourceName, sessionID strin
 			startedAt = tracker.lastStepTime
 		}
 	}
-	if tracker != nil {
-		tracker.lastStepTime = ts
+	if !estimated {
+		tracker.advanceStep(ts)
 	}
 
 	ttftMs := rec.TimeToFirstTokenMs
 	ttftApprox := ttftMs <= 0
 
-	status := strings.ToLower(strings.TrimSpace(rec.Status))
-	if status == "" {
-		if strings.TrimSpace(rec.Error) != "" {
-			status = "error"
-		} else {
-			status = "ok"
-		}
-	}
+	status, code, summary := codexStatus(rec.Status, rec.Error, rec.StatusCode, rec.StatusCamel)
 
+	var usageAt time.Time
+	if !estimated && (inTok > 0 || crTok > 0 || ccTok > 0 || outTok > 0) {
+		usageAt = ts
+	}
+	if tracker != nil {
+		input = tracker.inputs[reqID].Merge(input)
+		tracker.inputs[reqID] = input
+	}
+	nonCachedIn, crTok, ccTok := input.Split()
 	payload := &domain.RequestMetricPayload{
+		ModelTimeEstimated:  estimated,
+		EstimatedEnd:        estimated,
+		UsageAt:             usageAt,
+		InferredModel:       strings.TrimSpace(rec.Model) == "" && model != "",
+		InclusiveInput:      true,
 		RequestID:           reqID,
 		Model:               model,
 		StartedAt:           startedAt,
 		CompletedAt:         ts,
+		EstimatedDuration:   !startedAt.IsZero(),
 		TotalDurationMs:     durMs,
 		TTFTMs:              ttftMs,
 		TTFTApproximate:     ttftApprox,
@@ -861,34 +1012,29 @@ func parseCodexTokenUsageRecord(raw json.RawMessage, sourceName, sessionID strin
 		CacheReadTokens:     crTok,
 		OutputTokens:        outTok,
 		Status:              status,
-		ErrorSummary:        strings.TrimSpace(rec.Error),
+		HTTPCode:            code,
+		ErrorSummary:        summary,
 		IsSubagent:          false,
 	}
 
 	if tracker != nil {
-		// 同一 response_id 严格 1:1 去重：若已存在则合并较大值而非新增重复请求
+		// 对外保留本行终态；只有后续计时补报需要继承胜出的完成证据。
+		winner := payload
 		if prev, exists := tracker.seenResponses[reqID]; exists {
-			if payload.InputTokens < prev.InputTokens {
-				payload.InputTokens = prev.InputTokens
+			other := prev
+			if domain.CompareRequestClock(domain.RequestStatus(status), ts, estimated, domain.RequestStatus(prev.Status), prev.CompletedAt, prev.EstimatedEnd) < 0 {
+				winner, other = prev, payload
 			}
-			if payload.OutputTokens < prev.OutputTokens {
-				payload.OutputTokens = prev.OutputTokens
-			}
-			if payload.CacheReadTokens < prev.CacheReadTokens {
-				payload.CacheReadTokens = prev.CacheReadTokens
-			}
-			if payload.CacheCreationTokens < prev.CacheCreationTokens {
-				payload.CacheCreationTokens = prev.CacheCreationTokens
-			}
-			if payload.TTFTMs <= 0 && prev.TTFTMs > 0 {
-				payload.TTFTMs = prev.TTFTMs
-				payload.TTFTApproximate = prev.TTFTApproximate
-			}
-			if payload.TotalDurationMs <= 0 && prev.TotalDurationMs > 0 {
-				payload.TotalDurationMs = prev.TotalDurationMs
-			}
+			payload.TTFTMs, payload.TTFTApproximate = domain.RequestTTFT(winner.TTFTMs, winner.TTFTApproximate, other.TTFTMs, other.TTFTApproximate)
+			payload.Model, payload.InferredModel, payload.UsageAt = domain.RequestModel(winner.Model, winner.InferredModel, winner.UsageAt, other.Model, other.InferredModel, other.UsageAt)
+			payload.ModelInherited = !payload.InferredModel && payload.Model != strings.TrimSpace(rec.Model)
+			tracker.resolveUsage(payload)
+			payload.OutputTokens = max(payload.OutputTokens, prev.OutputTokens)
+			payload.TotalDurationMs, payload.EstimatedDuration = domain.RequestDuration(payload.TotalDurationMs, payload.EstimatedDuration, prev.TotalDurationMs, prev.EstimatedDuration)
 		}
 		stored := *payload
+		stored.Status, stored.HTTPCode, stored.ErrorSummary = winner.Status, winner.HTTPCode, winner.ErrorSummary
+		stored.CompletedAt, stored.EstimatedEnd = winner.CompletedAt, winner.EstimatedEnd
 		tracker.seenResponses[reqID] = &stored
 		tracker.lastRequestID = reqID
 	}
@@ -902,6 +1048,33 @@ func parseCodexTokenUsageRecord(raw json.RawMessage, sourceName, sessionID strin
 			Timestamp:     ts,
 			RequestMetric: payload,
 		},
+	}
+}
+
+// HistoryTurns 在一次扫描内按来源和会话收齐真实回合，合流后再修正推断价格。
+type HistoryTurns map[[2]string]domain.TurnModels
+
+func (h HistoryTurns) Observe(source string, ev domain.SessionEvent) {
+	if ev.Meta == nil || ev.Meta.ModelTimeEstimated || ev.Meta.Model == "" {
+		return
+	}
+	key := [2]string{source, ev.SessionID}
+	turns := h[key]
+	turns.Record(ev.Timestamp, ev.Meta.Model)
+	h[key] = turns
+}
+
+func (h HistoryTurns) Reprice(rows []domain.RequestMetricView, rules []domain.ModelPricingRule) {
+	for i := range rows {
+		r := &rows[i]
+		if !r.InclusiveInput || r.UsageAt.IsZero() || r.Model != "" && !r.InferredModel || r.IsSubagent {
+			continue
+		}
+		model := h[[2]string{r.SourceID, r.SessionID}].At(r.UsageAt, r.Model)
+		if model != r.Model {
+			r.Model, r.InferredModel = model, true
+			r.CostUSD, r.HasCost = domain.EstimateCostUSDWithRules(model, rules, r.InputTokens, r.CacheCreationTokens, r.CacheReadTokens, r.OutputTokens)
+		}
 	}
 }
 
@@ -926,6 +1099,9 @@ func ScanHistoricalRequests(
 	}
 
 	var results []domain.RequestMetricView
+	type requestKey struct{ session, id string }
+	indices := make(map[requestKey]int)
+	turns := make(HistoryTurns)
 	_ = filepath.WalkDir(sessionsDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -940,13 +1116,19 @@ func ScanHistoricalRequests(
 		if infoErr != nil {
 			return nil
 		}
-		if !since.IsZero() && fi.ModTime().Before(since) {
-			return nil
-		}
-		results = append(results, scanSingleCodexFile(ctx, realRoot, path, sourceName, fi.ModTime(), since, customPricing)...)
+		scanSingleCodexFile(ctx, realRoot, path, sourceName, fi.ModTime(), customPricing, turns, func(row domain.RequestMetricView) {
+			key := requestKey{row.SessionID, row.ID}
+			if idx, ok := indices[key]; ok {
+				results[idx] = domain.MergeRequestMetrics(row, results[idx], customPricing)
+			} else {
+				indices[key] = len(results)
+				results = append(results, row)
+			}
+		})
 		return nil
 	})
-	return results, nil
+	turns.Reprice(results, customPricing)
+	return slices.DeleteFunc(results, func(row domain.RequestMetricView) bool { return row.CompletedAt.Before(since) }), nil
 }
 
 func scanSingleCodexFile(
@@ -955,20 +1137,19 @@ func scanSingleCodexFile(
 	path string,
 	sourceName string,
 	modTime time.Time,
-	since time.Time,
 	customPricing []domain.ModelPricingRule,
-) []domain.RequestMetricView {
+	turns HistoryTurns,
+	visit func(domain.RequestMetricView),
+) {
 	f, err := ingestion.OpenLog(root, path)
 	if err != nil {
-		return nil
+		return
 	}
 	defer f.Close()
 
 	sid := fallbackSessionID(path)
 	sessionName := sid
 	tracker := NewRolloutTracker()
-	byID := make(map[string]domain.RequestMetricView)
-	order := make([]string, 0, 16)
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
@@ -984,15 +1165,13 @@ func scanSingleCodexFile(
 					sid = detectedSID
 				}
 				for _, ev := range events {
+					turns.Observe("", ev)
 					if ev.Type == domain.EventSessionMeta && ev.Meta != nil && ev.Meta.Name != "" {
 						sessionName = ev.Meta.Name
 					}
 					if ev.Type == domain.EventRequestMetric && ev.RequestMetric != nil {
 						rm := ev.RequestMetric
-						ts := ev.Timestamp
-						if !since.IsZero() && ts.Before(since) {
-							continue
-						}
+						ts := rm.CompletedAt
 						costUSD, hasCost := domain.EstimateCostUSDWithRules(
 							rm.Model,
 							customPricing,
@@ -1003,16 +1182,20 @@ func scanSingleCodexFile(
 						)
 						tps, tpsApprox := domain.CalculateTokensPerSec(rm.OutputTokens, rm.TotalDurationMs, rm.TTFTMs, rm.TTFTApproximate)
 						key := rm.RequestID
-						if _, exists := byID[key]; !exists {
-							order = append(order, key)
-						}
-						byID[key] = domain.RequestMetricView{
+						row := domain.RequestMetricView{
+							EstimatedDuration: rm.EstimatedDuration,
+							EstimatedEnd:      rm.EstimatedEnd,
+							UsageAt:           rm.UsageAt,
+							InferredModel:     rm.InferredModel,
+							InclusiveInput:    rm.InclusiveInput,
+							AdapterKind:       "codex", SourceKind: domain.SourceCodex,
 							ID:                  key,
 							SessionID:           sid,
 							SessionName:         sessionName,
 							Source:              sourceName,
 							Model:               rm.Model,
 							TimestampMs:         ts.UnixMilli(),
+							CompletedAt:         ts,
 							TotalDurationMs:     rm.TotalDurationMs,
 							TTFTMs:              rm.TTFTMs,
 							TTFTApproximate:     rm.TTFTApproximate,
@@ -1027,6 +1210,10 @@ func scanSingleCodexFile(
 							Status:              rm.Status,
 							ErrorSummary:        rm.ErrorSummary,
 						}
+						if rm.Status == "error" || rm.Status == "rate_limited" {
+							row.ErrorCategory = errcluster.Classify(errcluster.Input{IsError: true, Kind: "request", Status: rm.Status, HTTPCode: rm.HTTPCode, Summary: rm.ErrorSummary})
+						}
+						visit(row)
 					}
 				}
 			}
@@ -1038,14 +1225,4 @@ func scanSingleCodexFile(
 			break
 		}
 	}
-
-	out := make([]domain.RequestMetricView, 0, len(order))
-	for _, k := range order {
-		item := byID[k]
-		if item.SessionName == "" {
-			item.SessionName = sessionName
-		}
-		out = append(out, item)
-	}
-	return out
 }

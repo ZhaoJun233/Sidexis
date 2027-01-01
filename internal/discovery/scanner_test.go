@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -61,7 +62,7 @@ func TestScanLocalAgentsFiveStatesAndSharedJunctionPool(t *testing.T) {
 		},
 	}
 
-	results := ScanLocalAgents(configured, ScanOptions{
+	results := ScanLocalAgents(t.Context(), configured, ScanOptions{
 		HomeDir: home,
 		AppData: appData,
 		Getenv:  func(string) string { return "" },
@@ -133,6 +134,14 @@ func TestScanLocalAgentsFiveStatesAndSharedJunctionPool(t *testing.T) {
 	}
 }
 
+func TestDiscoveryStopsOnShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := ScanLocalAgents(ctx, nil, ScanOptions{LookPath: func(string) (string, error) { t.Fatal("退出后继续查找命令"); return "", nil }}); got != nil {
+		t.Fatal(got)
+	}
+}
+
 func TestScanLocalAgentsReadOnlyAndNoSideEffects(t *testing.T) {
 	home := t.TempDir()
 	codexDir := filepath.Join(home, ".codex")
@@ -146,7 +155,7 @@ func TestScanLocalAgentsReadOnlyAndNoSideEffects(t *testing.T) {
 	// 稍微停顿确保如果被误写会有明显 mtime 变化
 	time.Sleep(15 * time.Millisecond)
 
-	items := ScanLocalAgents(nil, ScanOptions{
+	items := ScanLocalAgents(t.Context(), nil, ScanOptions{
 		HomeDir:  home,
 		Getenv:   func(string) string { return "" },
 		LookPath: func(string) (string, error) { return "", errors.New("not found") },

@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -64,10 +65,11 @@ func (adapter Adapter) skip(rel string) bool {
 }
 
 type reader struct {
-	tail *ingestion.FileTailer
-	line int
-	seen map[string][32]byte
-	meta bool
+	snapshot []byte
+	tail     *ingestion.FileTailer
+	line     int
+	seen     map[string][32]byte
+	meta     bool
 }
 
 func (adapter Adapter) Start(ctx context.Context, out chan<- domain.SessionEvent) error {
@@ -153,6 +155,16 @@ func (adapter Adapter) read(ctx context.Context, path string, modified time.Time
 		record.emit(event, key, send)
 	}
 	if strings.EqualFold(filepath.Ext(path), ".jsonl") {
+		if state.snapshot != nil {
+			for line := range bytes.Lines(state.snapshot) {
+				if ctx.Err() != nil || line[len(line)-1] != '\n' {
+					return
+				}
+				state.line++
+				consume(bytes.TrimSuffix(line, []byte{'\n'}), state.line)
+			}
+			return
+		}
 		if state.tail == nil {
 			state.tail = ingestion.NewFileTailer(path)
 			state.line = 0
@@ -175,12 +187,15 @@ func (adapter Adapter) read(ctx context.Context, path string, modified time.Time
 		}
 		return
 	}
-	if info.Size() > 64<<20 {
-		return
-	}
-	data, err := ingestion.ReadLog(adapter.Root, path)
-	if err != nil {
-		return
+	data := state.snapshot
+	if data == nil {
+		if info.Size() > 64<<20 {
+			return
+		}
+		data, err = ingestion.ReadLog(adapter.Root, path)
+		if err != nil {
+			return
+		}
 	}
 	var rows []json.RawMessage
 	switch adapter.Kind {
@@ -203,6 +218,40 @@ func (adapter Adapter) read(ctx context.Context, path string, modified time.Time
 	for index, row := range rows {
 		consume(row, index)
 	}
+}
+
+// VisitSnapshot 只解析调用方限量读取的同一份内容，不再重新打开日志。
+func (adapter Adapter) VisitSnapshot(ctx context.Context, path string, data []byte, modified, since time.Time, pricing []domain.ModelPricingRule, visit func(domain.RequestMetricView) error) error {
+	if len(data) == 0 {
+		return ctx.Err()
+	}
+	return adapter.visitHistory(ctx, path, &reader{snapshot: data}, modified, since, pricing, visit)
+}
+
+func (adapter Adapter) visitHistory(ctx context.Context, path string, state *reader, modified, since time.Time, pricing []domain.ModelPricingRule, visit func(domain.RequestMetricView) error) error {
+	name := filepath.Base(filepath.Dir(path))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var failure error
+	adapter.read(ctx, path, modified, state, func(event domain.SessionEvent) {
+		if event.Meta != nil && event.Meta.ProjectPath != "" {
+			name = filepath.Base(event.Meta.ProjectPath)
+		}
+		m := event.RequestMetric
+		if m == nil || event.Timestamp.Before(since) || failure != nil {
+			return
+		}
+		cost, known := domain.EstimateCostUSDWithRules(m.Model, pricing, m.InputTokens, m.CacheCreationTokens, m.CacheReadTokens, m.OutputTokens)
+		rate, approx := domain.CalculateTokensPerSec(m.OutputTokens, m.TotalDurationMs, m.TTFTMs, m.TTFTApproximate)
+		failure = visit(domain.RequestMetricView{CompletedAt: event.Timestamp, ID: m.RequestID, SessionID: event.SessionID, SessionName: name, Source: adapter.Source, Model: m.Model, TimestampMs: event.Timestamp.UnixMilli(), InputTokens: m.InputTokens, OutputTokens: m.OutputTokens, CacheReadTokens: m.CacheReadTokens, CacheCreationTokens: m.CacheCreationTokens, TotalDurationMs: m.TotalDurationMs, TTFTMs: m.TTFTMs, TTFTApproximate: m.TTFTApproximate, TokensPerSec: rate, TokensPerSecApprox: approx, CostUSD: cost, HasCost: known, Status: m.Status, ErrorSummary: m.ErrorSummary})
+		if failure != nil {
+			cancel()
+		}
+	})
+	if failure != nil {
+		return failure
+	}
+	return ctx.Err()
 }
 
 func (adapter Adapter) History(ctx context.Context, since time.Time, pricing []domain.ModelPricingRule) ([]domain.RequestMetricView, error) {
@@ -236,29 +285,15 @@ func (adapter Adapter) History(ctx context.Context, since time.Time, pricing []d
 		if err != nil || info.ModTime().Before(since) {
 			return nil
 		}
-		name := filepath.Base(filepath.Dir(path))
-		adapter.read(ctx, path, info.ModTime(), &reader{}, func(event domain.SessionEvent) {
-			if event.Meta != nil && event.Meta.ProjectPath != "" {
-				name = filepath.Base(event.Meta.ProjectPath)
-			}
-			metric := event.RequestMetric
-			if metric == nil || event.Timestamp.Before(since) {
-				return
-			}
-			cost, known := domain.EstimateCostUSDWithRules(metric.Model, pricing, metric.InputTokens, metric.CacheCreationTokens, metric.CacheReadTokens, metric.OutputTokens)
-			rate, approx := domain.CalculateTokensPerSec(metric.OutputTokens, metric.TotalDurationMs, metric.TTFTMs, metric.TTFTApproximate)
-			row := domain.RequestMetricView{ID: metric.RequestID, SessionID: event.SessionID, SessionName: name, Source: adapter.Source, Model: metric.Model,
-				TimestampMs: event.Timestamp.UnixMilli(), InputTokens: metric.InputTokens, OutputTokens: metric.OutputTokens, CacheReadTokens: metric.CacheReadTokens,
-				CacheCreationTokens: metric.CacheCreationTokens, TotalDurationMs: metric.TotalDurationMs, TTFTApproximate: metric.TTFTApproximate,
-				TokensPerSec: rate, TokensPerSecApprox: approx, CostUSD: cost, HasCost: known, Status: metric.Status}
+		return adapter.visitHistory(ctx, path, &reader{}, info.ModTime(), since, pricing, func(row domain.RequestMetricView) error {
 			if index, ok := indices[row.ID]; ok {
 				rows[index] = row
 			} else {
 				indices[row.ID] = len(rows)
 				rows = append(rows, row)
 			}
+			return nil
 		})
-		return nil
 	})
 	return rows, err
 }

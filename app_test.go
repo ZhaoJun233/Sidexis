@@ -28,6 +28,8 @@ type fakeWindowDriver struct {
 	posX         int
 	posY         int
 	alwaysOnTop  bool
+	theme        string
+	backdropMode string
 	showCount    int
 	hideCount    int
 	unminCount   int
@@ -81,6 +83,13 @@ func (f *fakeWindowDriver) GetPosition() (int, int) {
 func (f *fakeWindowDriver) SetAlwaysOnTop(top bool) {
 	f.mu.Lock()
 	f.alwaysOnTop = top
+	f.mu.Unlock()
+}
+
+func (f *fakeWindowDriver) SetAppearance(theme, backdropMode string) {
+	f.mu.Lock()
+	f.theme = theme
+	f.backdropMode = backdropMode
 	f.mu.Unlock()
 }
 
@@ -161,8 +170,14 @@ func TestAppOrchestrationMockProtocolAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("开启隐私模式失败")
 	}
 	redactedSnap := app.GetSnapshot()
-	if redactedSnap.ActiveSession == nil || redactedSnap.ActiveSession.ProjectPath != `D:\Users\<user>\labs\relay-bench` {
+	if redactedSnap.ActiveSession == nil || redactedSnap.ActiveSession.ProjectPath != "" || redactedSnap.ActiveSession.LogPath != "" || redactedSnap.ActiveSession.Model != "" {
 		t.Fatalf("隐私脱敏未在快照出口生效: %+v", redactedSnap.ActiveSession)
+	}
+	if app.hub.SessionPath(app.runCtx, redactedSnap.ActiveSession.ID, "project") == "" {
+		t.Fatal("受控定位丢失路径")
+	}
+	if err := app.OpenPathInExplorer("missing-session", "project"); err == nil {
+		t.Fatal("未知会话不应定位")
 	}
 
 	// 验证关闭 Mock 模式后自动清理模拟会话并原子落盘配置
@@ -188,6 +203,85 @@ func TestAppOrchestrationMockProtocolAndGracefulShutdown(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatalf("应用 shutdown 未能在 3 秒内回收全部 goroutine")
+	}
+}
+
+func TestMockFinalStageAndRealSourceIsolation(t *testing.T) {
+	cfg := config.DefaultConfig()
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "sessions"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agents = []domain.AgentSourceConfig{{ID: "real-source", Kind: "codex", Name: "mock", Enabled: true, LogDir: root}}
+	cfg.DND = true
+	app, _ := newTestAppWithHome(t, t.TempDir(), cfg)
+	app.mockInterval = 5 * time.Millisecond
+	app.SetMockMode(true)
+	const id = "mock-session-sidexis"
+	var snap domain.AppSnapshot
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		app.SelectSession(id)
+		snap = app.GetSnapshot()
+		if s := snap.ActiveSession; s != nil && s.ID == id && s.Context.CompactCount > 0 && len(s.Requests) == 21 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s := snap.ActiveSession
+	if s == nil || s.ID != id || !s.IsMock || s.Context.CompactCount == 0 || len(s.Requests) != 21 {
+		t.Fatal("第五阶段未完成", s)
+	}
+	for _, r := range s.Requests {
+		if !r.IsMock || r.TotalDurationMs <= 0 {
+			t.Fatal(r)
+		}
+	}
+	q, err := app.QueryRequests("current", false)
+	if err != nil || q.KPI.TotalRequests != 21 || q.KPI.P95DurationMs != 24500 || q.KPI.MaxDurationMs != 36800 || q.KPI.ErrorRequests != 5 {
+		t.Fatal(q.KPI, err)
+	}
+	if counts := domain.CountRequestErrors(q.Items); counts != (domain.ErrorCategoryCounts{ContextLimit: 1, RateLimit: 1, Timeout: 1, ToolFailure: 1, PermissionDenied: 1}) {
+		t.Fatal(counts)
+	}
+	accounts := map[string]bool{}
+	states := map[domain.QuotaFreshness]bool{}
+	pools := 0
+	retained, failed := false, false
+	for _, item := range snap.Quotas {
+		if item.ProviderKind == "subscription" {
+			pools++
+			accounts[item.AccountID] = true
+			states[item.Freshness] = true
+			if item.Freshness == domain.QuotaFreshnessExpired && item.Remaining == 86 && item.ValueState == domain.QuotaValueRatio {
+				retained = true
+			}
+		} else if item.AttemptState == domain.QuotaAttemptFailed && item.ErrorCode == "timeout" && item.Remaining == 38 && item.LastAttemptAtMs > item.UpdatedAtMs {
+			failed = true
+		}
+	}
+	if len(accounts) != 3 || pools != 4 || !states[domain.QuotaFreshnessFresh] || !states[domain.QuotaFreshnessExpiring] || !retained || !failed || len(snap.Config.Subscriptions) != 0 {
+		t.Fatal(snap.Quotas)
+	}
+	ev := domain.SessionEvent{SessionID: "real", Source: "mock", AdapterKind: "codex", SourceID: "real-source", Timestamp: time.Now(), Type: domain.EventRequestMetric, RequestMetric: &domain.RequestMetricPayload{RequestID: "real-r", Status: "ok", InputTokens: 37}}
+	app.hub.Events() <- ev
+	ev.Type = domain.EventQuotaUpdate
+	ev.RequestMetric = nil
+	ev.QuotaUpdate = &domain.QuotaUpdatePayload{ID: "not-mock", ProviderKind: "subscription"}
+	app.hub.Events() <- ev
+	if got := app.GetSnapshot(); len(got.Quotas) != len(snap.Quotas) {
+		t.Fatal("真实来源伪装成模拟额度")
+	}
+	app.mu.Lock()
+	active := app.cfg.Clone()
+	app.mu.Unlock()
+	if usage, err := app.querySvc.ComputeBudgetUsage(t.Context(), active, "daily", "global"); err != nil || usage.Truncated || usage.TotalTokens != 37 {
+		t.Fatal("真实预算混入模拟请求", usage, err)
+	}
+	app.SetMockMode(false)
+	clean := app.GetSnapshot()
+	if clean.MockActive || len(clean.Quotas) != 0 || len(clean.Sessions) != 1 || clean.ActiveSession == nil || clean.ActiveSession.ID != "real" || clean.ActiveSession.IsMock || clean.ActiveSession.SourceKind != domain.SourceCodex {
+		t.Fatal(clean)
 	}
 }
 
@@ -267,7 +361,7 @@ func TestAppQuotaDPAPISecretMaskingAndWideModeCollapseReset(t *testing.T) {
 			Enabled:     false,
 			Scope:       config.QuotaScopeGlobal,
 			Kind:        config.QuotaKindOpenRouter,
-			Endpoint:    "https://openrouter.ai/api/v1/auth/key",
+			Endpoint:    "https://openrouter.ai/api/v1/key",
 			PlainSecret: &plainSecret,
 		},
 	}
@@ -321,5 +415,18 @@ func TestAppQuotaDPAPISecretMaskingAndWideModeCollapseReset(t *testing.T) {
 	drv.mu.Unlock()
 	if restoredW != 320 {
 		t.Fatalf("从胶囊重新展开后应恢复 320px 紧凑态，实际 %d", restoredW)
+	}
+
+	// 4. 切换主题与背景模式应同步驱动原生窗口材质外观更新
+	light := config.ThemeLight
+	glass := config.BackdropGlass
+	if _, err := app.UpdateConfig(config.Patch{Theme: &light, BackdropMode: &glass}); err != nil {
+		t.Fatalf("更新主题与玻璃模式失败: %v", err)
+	}
+	drv.mu.Lock()
+	gotTheme, gotBackdrop := drv.theme, drv.backdropMode
+	drv.mu.Unlock()
+	if gotTheme != config.ThemeLight || gotBackdrop != config.BackdropGlass {
+		t.Fatalf("原生窗口外观未同步更新: theme=%q backdrop=%q", gotTheme, gotBackdrop)
 	}
 }

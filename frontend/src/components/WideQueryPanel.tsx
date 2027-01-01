@@ -1,4 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ErrorFilters } from './LogStream';
+import { requestRowKey, useExpandedRequest } from '../utils/requestRow';
+import { SummaryExport, type TelemetryExportProps } from './TelemetryExportSettings';
+import { computeRequestKPI, failureCategory, requestStatus } from '../utils/kpi';
 import {
   ArrowDownUp,
   Bot,
@@ -12,7 +16,9 @@ import {
 } from 'lucide-react';
 import type {
   CurrencyCode,
-  QueryKPI,
+  ErrorCategory,
+  RequestStatus,
+  SourceKind,
   QueryRange,
   QueryResult,
   RequestMetricView,
@@ -28,13 +34,13 @@ import {
   shortModelName,
 } from '../utils/format';
 
-interface WideQueryPanelProps {
+interface WideQueryPanelProps extends TelemetryExportProps {
+  snapshotGeneration?: number;
   activeSessionRequests: RequestMetricView[];
   hiddenSessionIds?: string[];
   currency: CurrencyCode | string;
   exchangeRate: number;
   hideCost: boolean;
-  privacyMode: boolean;
   onToggleCurrency: () => void;
   onQueryRequests: (range: QueryRange, forceRefresh?: boolean) => Promise<QueryResult | null>;
   onCollapseWide: () => void;
@@ -42,77 +48,7 @@ interface WideQueryPanelProps {
 
 type SortField = 'time' | 'cost' | 'duration' | 'ttft' | 'tokens';
 type ScopeFilter = 'all' | 'main' | 'subagent';
-type StatusFilter = 'all' | 'ok' | 'error';
-
-function computeClientKPI(items: RequestMetricView[]): QueryKPI {
-  if (items.length === 0) {
-    return {
-      totalRequests: 0,
-      totalCostUsd: 0,
-      hasCost: false,
-      avgTtftMs: 0,
-      p95TtftMs: 0,
-      avgDurationMs: 0,
-      avgTokensPerSec: 0,
-      cacheHitRate: 0,
-      totalTokens: 0,
-    };
-  }
-  let cost = 0;
-  let hasCost = false;
-  const ttfts: number[] = [];
-  let sumDur = 0;
-  let durCnt = 0;
-  let sumTps = 0;
-  let tpsCnt = 0;
-  let inTok = 0;
-  let ccTok = 0;
-  let crTok = 0;
-  let outTok = 0;
-
-  for (const r of items) {
-    if (r.hasCost) {
-      cost += r.costUsd;
-      hasCost = true;
-    }
-    if (r.ttftMs > 0) {
-      ttfts.push(r.ttftMs);
-    }
-    if (r.totalDurationMs > 0) {
-      sumDur += r.totalDurationMs;
-      durCnt += 1;
-    }
-    if (r.tokensPerSec > 0) {
-      sumTps += r.tokensPerSec;
-      tpsCnt += 1;
-    }
-    inTok += Math.max(0, r.inputTokens || 0);
-    ccTok += Math.max(0, r.cacheCreationTokens || 0);
-    crTok += Math.max(0, r.cacheReadTokens || 0);
-    outTok += Math.max(0, r.outputTokens || 0);
-  }
-
-  let avgTtft = 0;
-  let p95Ttft = 0;
-  if (ttfts.length > 0) {
-    avgTtft = Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length);
-    ttfts.sort((a, b) => a - b);
-    const idx = Math.max(0, Math.min(ttfts.length - 1, Math.ceil(ttfts.length * 0.95) - 1));
-    p95Ttft = ttfts[idx];
-  }
-  const cacheDenom = inTok + ccTok + crTok;
-  return {
-    totalRequests: items.length,
-    totalCostUsd: cost,
-    hasCost,
-    avgTtftMs: avgTtft,
-    p95TtftMs: p95Ttft,
-    avgDurationMs: durCnt > 0 ? Math.round(sumDur / durCnt) : 0,
-    avgTokensPerSec: tpsCnt > 0 ? sumTps / tpsCnt : 0,
-    cacheHitRate: cacheDenom > 0 ? crTok / cacheDenom : 0,
-    totalTokens: inTok + ccTok + crTok + outTok,
-  };
-}
+type StatusFilter = 'all' | RequestStatus;
 
 // ~560px 单窗体自适应宽查询视图：跨会话（当前/今日/近7天）、KPI、多维筛选排序、行内拆解与 CSV 导出
 export function WideQueryPanel({
@@ -122,6 +58,8 @@ export function WideQueryPanel({
   exchangeRate,
   hideCost,
   privacyMode,
+  snapshotGeneration,
+  onExportMetricsSummary,
   onToggleCurrency,
   onQueryRequests,
   onCollapseWide,
@@ -131,13 +69,14 @@ export function WideQueryPanel({
   const [remoteResult, setRemoteResult] = useState<{
     range: QueryRange;
     privacy: boolean;
-    items: RequestMetricView[];
+    result: QueryResult | null;
   } | null>(null);
   const matching = remoteResult?.range === timeRange && remoteResult.privacy === privacyMode;
   const loading = timeRange !== 'current' && !matching;
 
   // 多维筛选与排序状态
-  const [sourceFilter, setSourceFilter] = useState('all');
+  const [category, setCategory] = useState<ErrorCategory>();
+  const [sourceFilter, setSourceFilter] = useState<SourceKind | 'all'>('all');
   const [modelQuery, setModelQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [scopeFilter, setScopeFilter] = useState<ScopeFilter>('all');
@@ -145,44 +84,48 @@ export function WideQueryPanel({
   const [sortField, setSortField] = useState<SortField>('time');
   const [sortAsc, setSortAsc] = useState(false);
 
-  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
 
   const fetchRange = useCallback(
     async (range: QueryRange, forceRefresh = false) => {
       const version = ++sequence.current;
       setRemoteResult(null);
-      let items: RequestMetricView[] = [];
+      setCopyState('idle');
+      let result: QueryResult | null = null;
       try {
         const res = await onQueryRequests(range, forceRefresh);
-        if (res?.range === range) items = res.items ?? [];
+        if (res?.range === range) result = res;
       } catch {
-        items = [];
+        result = null;
       }
-      if (version === sequence.current) setRemoteResult({ range, privacy: privacyMode, items });
+      if (version === sequence.current) setRemoteResult({ range, privacy: privacyMode, result });
     },
     [onQueryRequests, privacyMode],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setModelQuery('');
+    setSourceFilter('all');
+    setScopeFilter('all');
+    setCategory(undefined);
+    setStatusFilter('all');
+    setExcludeHidden(false);
+  }, [privacyMode]);
+
+  useLayoutEffect(() => {
+    setCopyState('idle');
     setRemoteResult(null);
-    setExpandedId(null);
     if (timeRange !== 'current') void fetchRange(timeRange);
     return () => { sequence.current++; };
-  }, [timeRange, privacyMode, fetchRange]);
+  }, [timeRange, privacyMode, fetchRange, snapshotGeneration]);
 
   const rawItems = useMemo<RequestMetricView[]>(() => {
-    if (timeRange === 'current') return activeSessionRequests;
-    return matching && remoteResult ? remoteResult.items : [];
+    if (timeRange === 'current') return activeSessionRequests.slice(-500);
+    return matching ? remoteResult?.result?.items ?? [] : [];
   }, [timeRange, activeSessionRequests, remoteResult, matching]);
 
   const availableSources = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of rawItems) {
-      if (r.source) {
-        set.add(r.source);
-      }
-    }
+    const set = new Set(rawItems.map(r => r.sourceKind || 'other'));
     return Array.from(set).sort();
   }, [rawItems]);
 
@@ -194,18 +137,14 @@ export function WideQueryPanel({
       if (excludeHidden && hiddenSet.has(r.sessionId)) {
         return false;
       }
-      if (sourceFilter !== 'all' && r.source !== sourceFilter) {
+      if (sourceFilter !== 'all' && (r.sourceKind || 'other') !== sourceFilter) {
         return false;
       }
       if (q && !(r.model || '').toLowerCase().includes(q) && !(r.sessionName || '').toLowerCase().includes(q)) {
         return false;
       }
-      if (statusFilter === 'ok' && r.status !== 'ok') {
-        return false;
-      }
-      if (statusFilter === 'error' && r.status === 'ok') {
-        return false;
-      }
+      if (statusFilter !== 'all' && requestStatus(r.status) !== statusFilter) return false;
+      if (category && failureCategory(r) !== category) return false;
       if (scopeFilter === 'main' && r.isSubagent) {
         return false;
       }
@@ -245,11 +184,15 @@ export function WideQueryPanel({
     });
 
     return list;
-  }, [rawItems, excludeHidden, hiddenSet, sourceFilter, modelQuery, statusFilter, scopeFilter, sortField, sortAsc]);
+  }, [rawItems, excludeHidden, hiddenSet, sourceFilter, modelQuery, statusFilter, scopeFilter, category, sortField, sortAsc]);
 
-  const kpi = useMemo(() => computeClientKPI(filteredItems), [filteredItems]);
+  const [expandedId, setExpandedId] = useExpandedRequest(filteredItems);
+  useLayoutEffect(() => setExpandedId(null), [privacyMode, timeRange, remoteResult?.result?.snapshotGeneration, setExpandedId]);
+  const kpi = useMemo(() => computeRequestKPI(filteredItems), [filteredItems]);
 
   const handleCopyCSV = async () => {
+    if (privacyMode) return;
+    const generation = sequence.current;
     const csv = buildRequestsCSV(filteredItems, {
       hideCost,
       privacyMode,
@@ -258,11 +201,13 @@ export function WideQueryPanel({
     });
     try {
       await navigator.clipboard.writeText(csv);
+      if (generation !== sequence.current) return;
       setCopyState('copied');
     } catch {
+      if (generation !== sequence.current) return;
       setCopyState('failed');
     }
-    window.setTimeout(() => setCopyState('idle'), 1600);
+    window.setTimeout(() => { if (generation === sequence.current) setCopyState('idle'); }, 1600);
   };
 
   return (
@@ -326,6 +271,8 @@ export function WideQueryPanel({
 
           <button
             type="button"
+            disabled={privacyMode}
+            title={privacyMode ? '隐私模式下已禁用明细导出' : undefined}
             onClick={() => void handleCopyCSV()}
             className="inline-flex items-center gap-1 rounded-md border border-white/[0.12] bg-white/[0.06] px-2 py-1 text-[12px] text-[#E2E8F0] transition-colors hover:bg-white/[0.14]"
           >
@@ -355,24 +302,34 @@ export function WideQueryPanel({
         </div>
       </div>
 
-      {/* 汇总 KPI 卡片（6 项核心遥测指标，2×3 舒展排版避免数字截断） */}
+      <div className="sx-summary-line">
+        {timeRange === 'current' && <span>仅含当前会话最近 500 条请求</span>}
+        {matching && remoteResult?.result?.truncated && <strong className="text-amber-300">样本达到上限，统计为截断估算</strong>}
+        <SummaryExport privacyMode={privacyMode} onExportMetricsSummary={onExportMetricsSummary}
+          request={{ mode: 'filtered', range: timeRange,
+            snapshotGeneration: timeRange === 'current' ? snapshotGeneration : matching ? remoteResult?.result?.snapshotGeneration : undefined,
+            filters: {
+              excludeHidden,
+              sourceKind: sourceFilter === 'all' ? undefined : sourceFilter,
+              modelQuery: modelQuery.trim() || undefined,
+              status: statusFilter === 'all' ? undefined : statusFilter,
+              scope: scopeFilter === 'all' ? undefined : scopeFilter,
+              errorCategory: category,
+            },
+          }} />
+      </div>
       <div className="sx-kpis sx-glass-panel grid shrink-0 grid-cols-3">
         <KpiCard label="总请求" value={String(kpi.totalRequests)} />
-        <KpiCard
-          label="总费用"
-          value={
-            hideCost
-              ? '已隐藏'
-              : formatCostWithCurrency(kpi.totalCostUsd, kpi.hasCost, currency, exchangeRate)
-          }
-        />
-        <KpiCard
-          label="均值 / P95 TTFT"
-          value={`${formatLatencyMs(kpi.avgTtftMs)} / ${formatLatencyMs(kpi.p95TtftMs)}`}
-        />
-        <KpiCard label="平均耗时" value={formatLatencyMs(kpi.avgDurationMs)} />
-        <KpiCard label="平均速率" value={formatTokPerSec(kpi.avgTokensPerSec)} />
+        <KpiCard label="错误率（失败 / 终态）" value={`${formatPercent(kpi.errorRate)} (${kpi.errorRequests}/${kpi.terminalRequests})`} />
         <KpiCard label="缓存命中率" value={formatPercent(kpi.cacheHitRate)} />
+        <KpiCard label="平均耗时" value={formatLatencyMs(kpi.avgDurationMs)} />
+        <KpiCard label="P95 耗时" value={formatLatencyMs(kpi.p95DurationMs)} />
+        <KpiCard label="最慢请求" value={formatLatencyMs(kpi.maxDurationMs)} />
+        <KpiCard label="均值 / P95 TTFT" value={`${formatLatencyMs(kpi.avgTtftMs)} / ${formatLatencyMs(kpi.p95TtftMs)}`} />
+        <KpiCard label="平均速率" value={formatTokPerSec(kpi.avgTokensPerSec)} />
+        {hideCost ? <KpiCard label="总 Token" value={`${kpi.tokensSaturated ? '≥' : ''}${formatTokens(kpi.totalTokens)}`} /> :
+          <KpiCard label="预估总费用" partial={kpi.partialCost}
+            value={formatCostWithCurrency(kpi.totalCostUsd, kpi.hasCost, currency, exchangeRate)} />}
       </div>
 
       {/* 多维筛选与排序条 */}
@@ -385,15 +342,15 @@ export function WideQueryPanel({
             value={modelQuery}
             onChange={(e) => setModelQuery(e.target.value)}
             placeholder="模型名 / 会话筛选…"
-            className="w-full rounded-md border border-white/[0.12] bg-black/40 py-1.5 pr-2.5 pl-7 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8] outline-none focus:border-sky-400/55"
+            className="w-full rounded-md border border-white/[0.12] bg-[var(--sx-code-bg)] py-1.5 pr-2.5 pl-7 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8] outline-none focus:border-sky-400/55"
           />
         </div>
 
         <select
           aria-label="按来源筛选"
           value={sourceFilter}
-          onChange={(e) => setSourceFilter(e.target.value)}
-          className="rounded-md border border-white/[0.12] bg-[#0F1626] px-2 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
+          onChange={(e) => setSourceFilter(e.target.value as SourceKind | 'all')}
+          className="rounded-md border border-white/[0.12] bg-[var(--sx-code-bg)] px-2 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
         >
           <option value="all">全部来源</option>
           {availableSources.map((src) => (
@@ -407,7 +364,7 @@ export function WideQueryPanel({
           aria-label="按层级筛选"
           value={scopeFilter}
           onChange={(e) => setScopeFilter(e.target.value as ScopeFilter)}
-          className="rounded-md border border-white/[0.12] bg-[#0F1626] px-2 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
+          className="rounded-md border border-white/[0.12] bg-[var(--sx-code-bg)] px-2 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
         >
           <option value="all">含子任务</option>
           <option value="main">仅主会话</option>
@@ -418,18 +375,20 @@ export function WideQueryPanel({
           aria-label="按状态筛选"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
-          className="rounded-md border border-white/[0.12] bg-[#0F1626] px-2 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
+          className="rounded-md border border-white/[0.12] bg-[var(--sx-code-bg)] px-2 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
         >
           <option value="all">全部状态</option>
           <option value="ok">正常</option>
-          <option value="error">异常/限流</option>
+          <option value="error">失败</option>
+          <option value="rate_limited">限流</option>
+          <option value="unknown">未知</option>
         </select>
 
         <select
           aria-label="排序字段"
           value={sortField}
           onChange={(e) => setSortField(e.target.value as SortField)}
-          className="rounded-md border border-white/[0.12] bg-[#0F1626] px-2 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
+          className="rounded-md border border-white/[0.12] bg-[var(--sx-code-bg)] px-2 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
         >
           <option value="time">按时间</option>
           <option value="cost">按费用</option>
@@ -461,6 +420,10 @@ export function WideQueryPanel({
         </label>
       </div>
 
+      <ErrorFilters categories={filteredItems.map(failureCategory)} selected={category} onSelect={setCategory}
+        description="仅统计具备请求指标的数据源中筛选后的终态失败请求，再次点击取消筛选" />
+      {matching && !remoteResult?.result && <span role="alert">查询失败，请刷新重试</span>}
+
       {/* 逐条请求明细列表（点击原地展开完整 Token 与思考/工具耗时拆解） */}
       <div className="sx-table sx-glass-panel min-h-[160px] flex-1 overflow-auto">
         <div className="sx-columns sticky top-0 z-10 border-b border-white/[0.1] py-2 text-[12px] font-medium text-[#94A3B8]">
@@ -479,9 +442,9 @@ export function WideQueryPanel({
             </div>
           ) : (
             filteredItems.map((r) => {
-              const rowKey = `${r.sessionId}-${r.id}`;
+              const rowKey = requestRowKey(r);
               const expanded = expandedId === rowKey;
-              const isErr = r.status !== 'ok';
+              const isErr = !!failureCategory(r);
               const totalTok =
                 (r.inputTokens || 0) +
                 (r.cacheCreationTokens || 0) +
@@ -609,7 +572,7 @@ export function WideQueryPanel({
                         )}
                       </div>
 
-                      {r.errorSummary && (
+                      {!privacyMode && r.errorSummary && (
                         <div className="mt-2 rounded border border-rose-500/35 bg-rose-500/[0.14] px-2.5 py-1.5 text-rose-200">
                           {r.errorSummary}
                         </div>
@@ -635,11 +598,11 @@ function DurationBar({ duration, total }: { duration?: number; total: number }) 
   );
 }
 
-function KpiCard({ label, value }: { label: string; value: string }) {
+function KpiCard({ label, value, partial }: { label: string; value: string; partial?: boolean }) {
   return (
-    <div className="px-4 py-3">
-      <div className="truncate text-[12px] text-[#94A3B8]">{label}</div>
-      <div title={value} className="mt-0.5 truncate text-[19px] font-semibold text-[#F8FAFC]">
+    <div className="min-w-0 px-2 py-1">
+      <div className="truncate text-[12px] text-[#94A3B8]">{label}{partial && <span className="ml-1 rounded bg-amber-500/15 px-1 text-amber-300">部分估算</span>}</div>
+      <div title={value} className="truncate text-[14px] font-semibold tabular-nums text-[#F8FAFC]">
         {value}
       </div>
     </div>

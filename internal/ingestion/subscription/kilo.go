@@ -110,7 +110,7 @@ func loginKilo(ctx context.Context, id string, open func(string) error, transpor
 	result := config.LoginResult{Provider: kilo, Subject: subject}
 	if n := profile.Balance.Credits; n != nil {
 		available := max(0, *n)
-		result.Pools = []config.LoginPool{{Pool: "可用积分", Unit: "credits", Remaining: &available}}
+		result.Pools = []config.LoginPool{{StableKey: "credits", Pool: "可用积分", Unit: "credits", Remaining: &available}}
 	}
 	return result, nil
 }

@@ -4,11 +4,37 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ZhaoJun233/sidexis/internal/domain"
 )
+
+func TestAssistantAPIError(t *testing.T) {
+	events := ParseTranscriptLineWithCorrelator([]byte(`{"type":"assistant","sessionId":"s","isApiErrorMessage":true,"message":{"id":"m","content":[{"type":"text","text":"too many requests"}]}}`), LineContext{}, NewRequestCorrelator())
+	if len(events) != 2 || events[0].Error == nil || events[1].RequestMetric.Status != "rate_limited" {
+		t.Fatal(events)
+	}
+}
+
+func TestClaudeFailureEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		fields, status string
+		code           int
+	}{
+		{`"error":"failed to generate response"`, "error", 0}, {`"error":"file.go:429","rateLimits":{}`, "error", 0}, {`"error":"request 429","rate_limits":null`, "error", 0}, {`"error":"X","rateLimits":[]`, "error", 0}, {`"error":{"status":429,"message":"X"}`, "rate_limited", 429}, {`"statusCode":403,"error":"denied"`, "error", 403}, {`"error":"too many requests"`, "rate_limited", 0}, {`"error":"rate_limit"`, "rate_limited", 0}, {`"error":"X","rateLimits":{"used":1}`, "rate_limited", 0}, {`"error":"` + strings.Repeat("界", 600) + `"`, "error", 0},
+	} {
+		events := ParseTranscriptLineWithCorrelator([]byte(`{"type":"system","subtype":"api_error","sessionId":"s","adapterKind":"mock","isMock":true,`+tc.fields+`}`), LineContext{}, NewRequestCorrelator())
+		if len(events) < 2 {
+			t.Fatal(events)
+		}
+		m := events[len(events)-1].RequestMetric
+		if m == nil || m.AdapterKind != "claude" || m.IsMock || m.Status != tc.status || m.HTTPCode != tc.code || events[0].Error.HTTPCode != tc.code || len([]rune(m.ErrorSummary)) > 512 {
+			t.Errorf("%s %+v", tc.fields, m)
+		}
+	}
+}
 
 func TestParseTranscriptLineSchemaAndFaultTolerance(t *testing.T) {
 	now := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)

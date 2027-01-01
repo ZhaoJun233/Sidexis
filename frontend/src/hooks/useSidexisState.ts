@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   EMPTY_SNAPSHOT,
   type AgentRulesView,
@@ -6,6 +6,8 @@ import {
   type ConfigPatch,
   type DiscoveredAgentView,
   type DockEdge,
+  type MetricsExportRequest,
+  type MetricsExportResult,
   type QueryRange,
   type QueryResult,
   type WebDAVSyncPatch,
@@ -24,7 +26,8 @@ interface WailsAppBridge {
   ToggleCollapsed?: () => Promise<boolean>;
   ToggleWideMode?: () => Promise<boolean>;
   SetWideMode?: (wide: boolean) => Promise<boolean>;
-  RefreshQuotas?: () => Promise<void>;
+  RefreshQuotas?: () => Promise<string | void>;
+  ExportMetricsSummary?: (req: MetricsExportRequest) => Promise<MetricsExportResult>;
   QueryRequests?: (timeRange: string, forceRefresh: boolean) => Promise<QueryResult>;
   SnapToEdge?: (edge: string) => Promise<void>;
   SetMockMode?: (enabled: boolean) => Promise<void>;
@@ -75,7 +78,8 @@ export interface SidexisActions {
   toggleCollapsed: () => Promise<void>;
   toggleWideMode: () => Promise<void>;
   setWideMode: (wide: boolean) => Promise<void>;
-  refreshQuotas: () => Promise<void>;
+  refreshQuotas: () => Promise<string | void>;
+  exportMetricsSummary: (req: MetricsExportRequest) => Promise<MetricsExportResult | null>;
   queryRequests: (timeRange: QueryRange, forceRefresh?: boolean) => Promise<QueryResult | null>;
   snapToEdge: (edge: DockEdge) => Promise<void>;
   setMockMode: (enabled: boolean) => Promise<void>;
@@ -111,22 +115,41 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
 } {
   const [snapshot, setSnapshot] = useState<AppSnapshot>(initialOverride ?? EMPTY_SNAPSHOT);
 
+  const latest = useRef(snapshot);
+  const queryGeneration = useRef(0);
+  const exportGeneration = useRef(0);
+  const viewGeneration = useRef(0);
+  const acceptSnapshot = useCallback((next: AppSnapshot) => {
+    const prev = latest.current;
+    if ((next.viewGeneration ?? 0) < (prev.viewGeneration ?? 0)) return;
+    if (prev.config.privacyMode !== next.config.privacyMode || prev.viewGeneration !== next.viewGeneration || prev.activeSessionId !== next.activeSessionId) viewGeneration.current++;
+    if (prev.config.hideCost !== next.config.hideCost) exportGeneration.current++;
+    latest.current = next;
+    setSnapshot(next);
+  }, []);
+
   useEffect(() => {
-    if (initialOverride) {
-      setSnapshot(initialOverride);
-    }
-  }, [initialOverride]);
+    if (initialOverride) acceptSnapshot(initialOverride);
+  }, [initialOverride, acceptSnapshot]);
 
   useEffect(() => {
     const bridge = getBridge();
     let active = true;
+    let pushed = false;
+    const unsubscribe = window.runtime?.EventsOn?.('sidexis:state', (nextSnap) => {
+      if (active && nextSnap?.config) {
+        pushed = true;
+        acceptSnapshot(nextSnap);
+      }
+    });
 
+    const initialView = viewGeneration.current;
     if (bridge?.GetSnapshot) {
       bridge
         .GetSnapshot()
         .then((snap) => {
-          if (active && snap && snap.config) {
-            setSnapshot(snap);
+          if (active && !pushed && initialView === viewGeneration.current && snap?.config) {
+            acceptSnapshot(snap);
           }
         })
         .catch(() => {
@@ -134,19 +157,14 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
         });
     }
 
-    const unsubscribe = window.runtime?.EventsOn?.('sidexis:state', (nextSnap) => {
-      if (active && nextSnap && nextSnap.config) {
-        setSnapshot(nextSnap);
-      }
-    });
-
     return () => {
+      viewGeneration.current++;
       active = false;
       if (typeof unsubscribe === 'function') {
         unsubscribe();
       }
     };
-  }, []);
+  }, [acceptSnapshot]);
 
   const selectSession = useCallback(async (sessionId: string) => {
     await getBridge()?.SelectSession?.(sessionId);
@@ -165,6 +183,7 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
   }, []);
 
   const togglePrivacy = useCallback(async () => {
+    viewGeneration.current++;
     await getBridge()?.TogglePrivacy?.();
   }, []);
 
@@ -191,7 +210,9 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
   }, []);
 
   const refreshQuotas = useCallback(async () => {
-    await getBridge()?.RefreshQuotas?.();
+    const refresh = getBridge()?.RefreshQuotas;
+    if (!refresh) throw new Error('额度刷新尚未就绪');
+    return refresh();
   }, []);
 
   const queryRequests = useCallback(
@@ -200,7 +221,17 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
       if (!bridge?.QueryRequests) {
         return null;
       }
-      return bridge.QueryRequests(timeRange, forceRefresh);
+      const generation = ++queryGeneration.current;
+      const view = viewGeneration.current;
+      const privacy = latest.current.config.privacyMode;
+      const stale = () => generation !== queryGeneration.current || view !== viewGeneration.current || privacy !== latest.current.config.privacyMode;
+      try {
+        const result = await bridge.QueryRequests(timeRange, forceRefresh);
+        return stale() ? null : result;
+      } catch (error) {
+        if (stale()) return null;
+        throw error;
+      }
     },
     [],
   );
@@ -372,6 +403,26 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
     [],
   );
 
+  const exportMetricsSummary = useCallback(async (req: MetricsExportRequest) => {
+    if (latest.current.config.privacyMode) throw new Error('隐私模式下已禁用导出');
+    const bridge = getBridge();
+    if (!bridge?.ExportMetricsSummary) throw new Error('指标摘要导出尚未就绪');
+    const generation = ++exportGeneration.current;
+    const view = viewGeneration.current;
+    const stale = () => generation !== exportGeneration.current || view !== viewGeneration.current || latest.current.config.privacyMode;
+    try {
+      const result = await bridge.ExportMetricsSummary(req);
+      if (stale()) return null;
+      if (req.mode === 'filtered' && req.snapshotGeneration !== result.snapshotGeneration) {
+        throw new Error('查询快照已变化，请刷新后重试');
+      }
+      return result;
+    } catch (error) {
+      if (stale()) return null;
+      throw error;
+    }
+  }, []);
+
   return {
     snapshot,
     actions: {
@@ -385,6 +436,7 @@ export function useSidexisState(initialOverride?: AppSnapshot): {
       setWideMode,
       refreshQuotas,
       queryRequests,
+      exportMetricsSummary,
       snapToEdge,
       setMockMode,
       dismissSubagentError,

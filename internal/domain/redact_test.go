@@ -81,7 +81,7 @@ func TestRedactSnapshotDoesNotMutateOriginal(t *testing.T) {
 	if strings.Contains(redacted.ActiveSession.ProjectPath, "alice") {
 		t.Fatalf("快照路径未脱敏: %s", redacted.ActiveSession.ProjectPath)
 	}
-	if !strings.Contains(redacted.ActiveSession.Logs[0].RawPayload, "[REDACTED]") {
+	if redacted.ActiveSession.Logs[0].RawPayload != "" || redacted.ActiveSession.Logs[0].Summary != "" {
 		t.Fatalf("日志密钥未脱敏: %s", redacted.ActiveSession.Logs[0].RawPayload)
 	}
 	if !strings.Contains(orig.ActiveSession.ProjectPath, "alice") {

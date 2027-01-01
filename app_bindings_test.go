@@ -93,8 +93,8 @@ func TestAppDiscoveryPrivacyNoRedactedWritebackAndIDOperations(t *testing.T) {
 	for _, it := range scanned {
 		if it.Kind == "codex" && it.Status == domain.DiscoveryAvailable {
 			codexCandID = it.CandidateID
-			if !strings.Contains(it.DetectedPath, "<user>") || strings.Contains(it.DetectedPath, `\Users\alice\`) {
-				t.Fatalf("隐私模式下 ScanLocalAgents 应对 Windows 用户目录脱敏为 <user>: %s", it.DetectedPath)
+			if it.DetectedPath != "" || it.RealLogPath != "" {
+				t.Fatalf("隐私模式下 ScanLocalAgents 应清空路径: %s", it.DetectedPath)
 			}
 		}
 	}
@@ -116,7 +116,7 @@ func TestAppDiscoveryPrivacyNoRedactedWritebackAndIDOperations(t *testing.T) {
 			importedAgent = ag
 		}
 	}
-	if importedAgent.LogDir != domain.RedactText(codexDir) || importedAgent.LogDir == codexDir {
+	if importedAgent.LogDir != "" {
 		t.Fatal("导入摘要未脱敏")
 	}
 	persisted, _, loadErr := config.Load(cfgPath)
@@ -154,6 +154,43 @@ func TestAppDiscoveryPrivacyNoRedactedWritebackAndIDOperations(t *testing.T) {
 	}
 }
 
+func TestTrustedIdentityAndRetryTerminalState(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Agents = []domain.AgentSourceConfig{}
+	a, path := newTestAppWithHome(t, t.TempDir(), cfg)
+	now := time.Now()
+	ev := domain.SessionEvent{Source: "mock", AdapterKind: "claude", SourceID: "real", SessionID: "s", Type: domain.EventRequestMetric, Timestamp: now, RequestMetric: &domain.RequestMetricPayload{RequestID: "r", Status: "error", ErrorSummary: "permission denied"}}
+	a.hub.Events() <- ev
+	first := a.GetSnapshot()
+	if first.ActiveSession == nil || first.ActiveSession.IsMock || first.ActiveSession.SourceKind != domain.SourceClaude || first.ActiveSession.Requests[0].ErrorCategory != domain.ErrorPermissionDenied {
+		t.Fatal(first.ActiveSession)
+	}
+	retry := ev
+	retry.Timestamp = now.Add(time.Second)
+	retry.RequestMetric = &domain.RequestMetricPayload{RequestID: "r", Status: "ok", ErrorSummary: "old error"}
+	a.hub.Events() <- retry
+	a.hub.Events() <- ev
+	after := a.GetSnapshot()
+	if after.ViewGeneration <= first.ViewGeneration || len(after.ActiveSession.Requests) != 1 {
+		t.Fatal(after)
+	}
+	row := after.ActiveSession.Requests[0]
+	if row.Status != "ok" || row.ErrorSummary != "" || row.ErrorCategory != "" || row.IsMock || row.SourceID != "real" {
+		t.Fatal(row)
+	}
+	if err := a.RenameSession("s", "真实会话"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, err := config.Load(path)
+	if err != nil || loaded.SessionAliases["s"] != "真实会话" {
+		t.Fatal("显示名混入模拟分支", err)
+	}
+	a.hub.ClearSourceSessions(a.runCtx, "mock")
+	if a.GetSnapshot().ActiveSession == nil {
+		t.Fatal("模拟清理误删真实会话")
+	}
+}
+
 func TestAppRenameHideMockIsolationAndAsyncAutoResurface(t *testing.T) {
 	home := t.TempDir()
 	initCfg := config.DefaultConfig()
@@ -170,6 +207,7 @@ func TestAppRenameHideMockIsolationAndAsyncAutoResurface(t *testing.T) {
 		Meta:      &domain.SessionMetaPayload{Name: "默认真实名", ExplicitName: true},
 	}
 	app.hub.Events() <- domain.SessionEvent{
+		IsMock: true, AdapterKind: "mock",
 		Source:    "mock",
 		SessionID: "mock-s1",
 		Type:      domain.EventSessionMeta,

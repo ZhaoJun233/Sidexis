@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io/fs"
@@ -46,7 +47,7 @@ type configuredMatch struct {
 }
 
 // ScanLocalAgents 执行纯只读本机 Agent 自动探测：双层物理路径去重 + 五态差异对比 + 轻量文件探针
-func ScanLocalAgents(configured []domain.AgentSourceConfig, opts ScanOptions) []domain.DiscoveredAgentView {
+func ScanLocalAgents(ctx context.Context, configured []domain.AgentSourceConfig, opts ScanOptions) []domain.DiscoveredAgentView {
 	env := normalizeEnv(opts)
 	lookPath := opts.LookPath
 	if lookPath == nil {
@@ -109,6 +110,9 @@ func ScanLocalAgents(configured []domain.AgentSourceConfig, opts ScanOptions) []
 	seenDetected := make(map[string]struct{})
 
 	for _, desc := range registry.All() {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if desc.CandidateRoots == nil {
 			continue
 		}
@@ -118,6 +122,9 @@ func ScanLocalAgents(configured []domain.AgentSourceConfig, opts ScanOptions) []
 			return roots[i].Priority < roots[j].Priority
 		})
 		for _, r := range roots {
+			if ctx.Err() != nil {
+				return nil
+			}
 			cleanPath := filepath.Clean(strings.TrimSpace(r.Path))
 			if cleanPath == "" || cleanPath == "." {
 				continue
@@ -158,6 +165,9 @@ func ScanLocalAgents(configured []domain.AgentSourceConfig, opts ScanOptions) []
 
 	views := make([]domain.DiscoveredAgentView, 0, len(candidates))
 	for _, pk := range poolKeys {
+		if ctx.Err() != nil {
+			return nil
+		}
 		group := poolGroups[pk]
 		sort.SliceStable(group, func(i, j int) bool {
 			if group[i].priority != group[j].priority {
@@ -171,7 +181,10 @@ func ScanLocalAgents(configured []domain.AgentSourceConfig, opts ScanOptions) []
 
 		primary := group[0]
 		cliInstalled := checkCLI(primary.desc)
-		fileCount, lastActiveMs := probeLogDir(primary.realLogPath, primary.desc, maxFiles, maxDepth)
+		fileCount, lastActiveMs := probeLogDir(ctx, primary.realLogPath, primary.desc, maxFiles, maxDepth)
+		if ctx.Err() != nil {
+			return nil
+		}
 
 		primaryStatus := domain.DiscoveryAvailable
 		matchedID := ""
@@ -312,7 +325,7 @@ func isReparseOrSymlink(path string) bool {
 }
 
 // probeLogDir 轻量只读探针：统计会话文件数与最近活跃时间，受深度与文件数上限保护，严格跳过 transcripts/
-func probeLogDir(dir string, desc registry.AgentDescriptor, maxFiles, maxDepth int) (fileCount int, lastActiveMs int64) {
+func probeLogDir(ctx context.Context, dir string, desc registry.AgentDescriptor, maxFiles, maxDepth int) (fileCount int, lastActiveMs int64) {
 	if dir == "" {
 		return 0, 0
 	}
@@ -323,6 +336,9 @@ func probeLogDir(dir string, desc registry.AgentDescriptor, maxFiles, maxDepth i
 
 	visited := 0
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return fs.SkipAll
+		}
 		if walkErr != nil {
 			return nil
 		}

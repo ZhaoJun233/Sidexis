@@ -70,8 +70,10 @@ func (a *Adapter) Start(ctx context.Context, out chan<- domain.SessionEvent) err
 	realRoot, _ := ingestion.ResolveRealPath(a.opts.RootDir)
 
 	// 启动扫描：加载活跃 sessions/<pid>.json 与最近 24h 前 10 个活跃项目会话，严格跳过 transcripts/
+	// 首次监听会再次枚举文件，保留未准入主日志在发现时的指纹以识别交接期写入。
+	baseline := make(map[string]ingestion.WatchEvent)
 	if realRoot != "" {
-		a.initialDiscovery(ctx, realRoot, out, tailPool, correlators, activeSessions, trackedTranscripts, seenSessionIdx, seenSubMeta)
+		a.initialDiscovery(ctx, realRoot, out, tailPool, correlators, activeSessions, trackedTranscripts, seenSessionIdx, seenSubMeta, baseline)
 	}
 
 	watchCh := make(chan ingestion.WatchEvent, 128)
@@ -97,6 +99,9 @@ func (a *Adapter) Start(ctx context.Context, out chan<- domain.SessionEvent) err
 			return err
 
 		case ev := <-watchCh:
+			if !ev.Initial {
+				baseline = nil
+			}
 			curRoot, _ := ingestion.ResolveRealPath(a.opts.RootDir)
 			if curRoot == "" {
 				continue
@@ -115,8 +120,10 @@ func (a *Adapter) Start(ctx context.Context, out chan<- domain.SessionEvent) err
 				sessionID := sessionIDFromTranscriptPath(ev.Path)
 				_, isTracked := trackedTranscripts[ev.Path]
 				_, isActive := activeSessions[sessionID]
-				// 运行期内有新写入的会话自动纳入追踪
-				if !isTracked && !isActive && (ev.Initial || time.Since(ev.ModTime) > a.opts.RecentWindow) {
+				before, known := baseline[ev.Path]
+				delete(baseline, ev.Path)
+				unchanged := ev.Initial && known && ev.Size == before.Size && ev.ModTime.Equal(before.ModTime)
+				if !isTracked && !isActive && (unchanged || time.Since(ev.ModTime) > a.opts.RecentWindow) {
 					continue
 				}
 				trackedTranscripts[ev.Path] = struct{}{}
@@ -163,6 +170,7 @@ func (a *Adapter) initialDiscovery(
 	trackedTranscripts map[string]struct{},
 	seenSessionIdx map[string]int64,
 	seenSubMeta map[string]int64,
+	baseline map[string]ingestion.WatchEvent,
 ) {
 	// 第一步：读取 sessions/<pid>.json 活跃会话索引
 	sessionsDir := filepath.Join(realRoot, "sessions")
@@ -194,6 +202,7 @@ func (a *Adapter) initialDiscovery(
 		path      string
 		sessionID string
 		modTime   time.Time
+		size      int64
 		isActive  bool
 	}
 	var candidates []transcriptCandidate
@@ -228,6 +237,7 @@ func (a *Adapter) initialDiscovery(
 			path:      path,
 			sessionID: sid,
 			modTime:   info.ModTime(),
+			size:      info.Size(),
 			isActive:  isAct,
 		})
 		return nil
@@ -246,6 +256,7 @@ func (a *Adapter) initialDiscovery(
 		if !c.isActive {
 			project := filepath.Dir(c.path)
 			if !projects[project] && len(projects) >= a.opts.MaxRecentProjects {
+				baseline[c.path] = ingestion.WatchEvent{ModTime: c.modTime, Size: c.size}
 				continue
 			}
 			projects[project] = true

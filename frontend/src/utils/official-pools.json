@@ -1,0 +1,140 @@
+{
+  "labelled": [
+    [
+      {
+        "id": "p0",
+        "name": "池 1 · bravo 主窗口 300 分钟",
+        "remaining": 17
+      },
+      {
+        "id": "p1",
+        "name": "池 2 · charlie 主窗口",
+        "remaining": 78
+      }
+    ],
+    [
+      {
+        "id": "p0",
+        "name": "池 1 · bravo 主窗口 300 分钟",
+        "remaining": 17
+      },
+      {
+        "id": "p1",
+        "name": "池 2 · charlie 主窗口",
+        "remaining": 78
+      }
+    ],
+    [
+      {
+        "id": "p2",
+        "name": "池 1 · alpha 主窗口 300 分钟",
+        "remaining": 86
+      },
+      {
+        "id": "p0",
+        "name": "池 2 · bravo 主窗口 300 分钟",
+        "remaining": 17
+      },
+      {
+        "id": "p1",
+        "name": "池 3 · charlie 主窗口",
+        "remaining": 78
+      }
+    ],
+    [
+      {
+        "id": "p2",
+        "name": "池 1 · alpha 主窗口 300 分钟",
+        "remaining": 86
+      },
+      {
+        "id": "p0",
+        "name": "池 2 · bravo 主窗口 300 分钟",
+        "remaining": 17
+      }
+    ],
+    [
+      {
+        "id": "p0",
+        "name": "池 1 · bravo 主窗口 300 分钟",
+        "remaining": 17
+      }
+    ],
+    [
+      {
+        "id": "p3",
+        "name": "池 1 · alpha 主窗口 300 分钟",
+        "remaining": 86
+      }
+    ]
+  ],
+  "unlabelled": [
+    [
+      {
+        "id": "p0",
+        "name": "池 1 主窗口 300 分钟",
+        "remaining": 17
+      },
+      {
+        "id": "p1",
+        "name": "池 2 · charlie 主窗口",
+        "remaining": 78
+      }
+    ],
+    [
+      {
+        "id": "p0",
+        "name": "池 1 主窗口 300 分钟",
+        "remaining": 17
+      },
+      {
+        "id": "p1",
+        "name": "池 2 · charlie 主窗口",
+        "remaining": 78
+      }
+    ],
+    [
+      {
+        "id": "p2",
+        "name": "池 1 主窗口 300 分钟",
+        "remaining": 86
+      },
+      {
+        "id": "p0",
+        "name": "池 2 主窗口 300 分钟",
+        "remaining": 17
+      },
+      {
+        "id": "p1",
+        "name": "池 3 · charlie 主窗口",
+        "remaining": 78
+      }
+    ],
+    [
+      {
+        "id": "p2",
+        "name": "池 1 主窗口 300 分钟",
+        "remaining": 86
+      },
+      {
+        "id": "p0",
+        "name": "池 2 主窗口 300 分钟",
+        "remaining": 17
+      }
+    ],
+    [
+      {
+        "id": "p0",
+        "name": "池 1 主窗口 300 分钟",
+        "remaining": 17
+      }
+    ],
+    [
+      {
+        "id": "p3",
+        "name": "池 1 主窗口 300 分钟",
+        "remaining": 86
+      }
+    ]
+  ]
+}

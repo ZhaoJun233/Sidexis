@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ZhaoJun233/sidexis/internal/domain"
@@ -31,6 +33,7 @@ type Options struct {
 
 // Notifier 在独立 goroutine 中接收 Hub 告警，受 DND 门控并发送 Win11 原生 Toast（失败降级托盘气泡）
 type Notifier struct {
+	generation  atomic.Uint64
 	isDND       func() bool
 	isPrivate   func() bool
 	sendToast   Sender
@@ -67,15 +70,30 @@ func (n *Notifier) Run(ctx context.Context, alerts <-chan domain.AlertEvent) {
 	}
 }
 
-// Deliver 按 DND 门控投递单条告警：优先 Win11 原生 Toast，失败时自动降级托盘气泡
+// DiscardPending 使在途降级失效并清空旧告警。
+func (n *Notifier) DiscardPending(alerts <-chan domain.AlertEvent) {
+	n.generation.Add(1)
+	for {
+		select {
+		case _, ok := <-alerts:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (n *Notifier) muted(ctx context.Context, generation uint64) bool {
+	dnd := n.isDND != nil && n.isDND()
+	private := n.isPrivate != nil && n.isPrivate()
+	return ctx.Err() != nil || dnd || private || generation != n.generation.Load()
+}
+
+// Deliver 在原生和降级投递前分别检查静音、隐私与代次。
 func (n *Notifier) Deliver(ctx context.Context, alert domain.AlertEvent) {
-	if ctx.Err() != nil || n.isDND != nil && n.isDND() {
-		return
-	}
-	if n.isPrivate != nil && n.isPrivate() {
-		alert.Title = domain.RedactText(alert.Title)
-		alert.Body = domain.RedactText(alert.Body)
-	}
+	generation := n.generation.Load()
 
 	launchURI := win32.BuildSessionProtocolURI(alert.SessionID)
 	payload := BuildToastXML(alert.Title, alert.Body, launchURI)
@@ -83,9 +101,14 @@ func (n *Notifier) Deliver(ctx context.Context, alert domain.AlertEvent) {
 	sendCtx, cancel := context.WithTimeout(ctx, n.sendTimeout)
 	defer cancel()
 
+	if n.muted(ctx, generation) {
+		return
+	}
 	if n.sendToast == nil || n.sendToast(sendCtx, payload) != nil {
-		if n.fallback != nil && ctx.Err() == nil && (n.isDND == nil || !n.isDND()) {
-			_ = n.fallback(alert.Title, alert.Body)
+		if n.fallback != nil && !n.muted(ctx, generation) {
+			if err := n.fallback(alert.Title, alert.Body); err != nil {
+				log.Print("托盘通知投递失败")
+			}
 		}
 	}
 }

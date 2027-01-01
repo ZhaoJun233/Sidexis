@@ -286,7 +286,7 @@ export function TopBar({
             <span
               data-testid="bg-alert-dot"
               title={`后台有 ${bgAlertSessions.length} 个会话存在告警`}
-              className={`h-2 w-2 shrink-0 rounded-full ring-2 ring-[#0E1525] ${alertDotClass(highestBgAlert)}`}
+              className={`h-2 w-2 shrink-0 rounded-full ring-2 ring-[var(--sx-surface-0)] ${alertDotClass(highestBgAlert)}`}
             />
           )}
           <ChevronDown
@@ -309,6 +309,7 @@ export function TopBar({
                   <button
                     type="button"
                     aria-label="快捷重命名当前会话"
+                    disabled={config.privacyMode}
                     onClick={() => startRename(currentSession)}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-sky-200 transition-colors hover:bg-sky-500/20"
                   >
@@ -459,6 +460,7 @@ export function TopBar({
                                     type="button"
                                     aria-label={`重命名会话 ${s.name}`}
                                     title="重命名会话"
+                                    disabled={config.privacyMode}
                                     onClick={() => startRename(s)}
                                     className="rounded p-0.5 text-[#94A3B8] transition-colors hover:bg-white/[0.12] hover:text-sky-200"
                                   >
@@ -624,7 +626,7 @@ export function TopBar({
             {pendingImportCount > 0 && (
               <span
                 data-testid="discovery-badge"
-                className="absolute -top-[6px] -right-[7px] flex h-[14px] min-w-[14px] items-center justify-center rounded-full bg-sky-300 px-0.5 text-[11px] font-semibold leading-none text-[#0B1220] ring-1 ring-[#0E1525]"
+                className="absolute -top-[6px] -right-[7px] flex h-[14px] min-w-[14px] items-center justify-center rounded-full bg-sky-300 px-0.5 text-[11px] font-semibold leading-none text-[#0B1220] ring-1 ring-[var(--sx-surface-0)]"
               >
                 {pendingImportCount > 9 ? '9+' : pendingImportCount}
               </span>

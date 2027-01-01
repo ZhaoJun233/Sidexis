@@ -8,11 +8,11 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ZhaoJun233/sidexis/internal/config"
@@ -30,7 +30,7 @@ const (
 type SecretDecryptor func(encrypted string) (string, error)
 
 // BudgetUsageProvider 抽象本地按日/按月用量查询能力
-type BudgetUsageProvider func(ctx context.Context, cfg config.Config, period, scope string) (costUSD float64, totalTokens int64)
+type BudgetUsageProvider func(ctx context.Context, cfg config.Config, period, scope string) (domain.BudgetUsage, error)
 
 // Options 配置只读额度轮询管理器
 type Options struct {
@@ -43,25 +43,37 @@ type Options struct {
 }
 
 type ruleBackoffState struct {
-	failures  int
-	nextTryAt time.Time
-	lastView  domain.QuotaItemView
+	failures int
+	at       time.Time
+	failure  quotaError
 }
 
-// Manager 负责严格只读 HTTP GET 额度轮询（New-API / OpenRouter / 自定义 JSON 路径）与本地预算兜底核算
+type schedule struct {
+	cfg       config.Config
+	gen       uint64
+	lastValid map[string]domain.QuotaItemView
+	backoff   map[string]ruleBackoffState
+}
+
+// mu 只保护入口信箱与取消句柄，网络、回调和批次等待都在锁外。
 type Manager struct {
 	mu          sync.Mutex
-	cfg         config.Config
+	generation  atomic.Uint64
+	latest      config.Config
+	manual      bool
+	cancel      context.CancelFunc
+	wake        chan struct{}
+	running     chan struct{}
+	standalone  bool
+	waiters     []chan []domain.QuotaItemView
+	onBatch     func(domain.QuotaBatch)
+	state       schedule
 	client      *http.Client
 	decrypt     SecretDecryptor
 	budgetUsage BudgetUsageProvider
 	onUpdate    func([]domain.QuotaItemView)
 	clock       func() time.Time
 	envLookup   func(string) string
-	backoff     map[string]*ruleBackoffState
-
-	refreshCh chan bool
-	cfgCh     chan config.Config
 }
 
 // NewManager 创建只读额度管理器
@@ -75,182 +87,460 @@ func NewManager(initialCfg config.Config, opts Options) *Manager {
 	if opts.EnvLookup == nil {
 		opts.EnvLookup = os.Getenv
 	}
-	return &Manager{
-		cfg:         initialCfg.Clone(),
+	m := &Manager{
+		latest:      initialCfg.Clone(),
 		client:      opts.Client,
 		decrypt:     opts.Decrypt,
 		budgetUsage: opts.BudgetUsage,
 		onUpdate:    opts.OnUpdate,
 		clock:       opts.Clock,
 		envLookup:   opts.EnvLookup,
-		backoff:     make(map[string]*ruleBackoffState),
-		refreshCh:   make(chan bool, 4),
-		cfgCh:       make(chan config.Config, 4),
+		state:       schedule{lastValid: make(map[string]domain.QuotaItemView), backoff: make(map[string]ruleBackoffState)},
+		wake:        make(chan struct{}, 1),
+	}
+	m.generation.Store(1)
+	return m
+}
+
+func (m *Manager) SetBatchCallback(fn func(domain.QuotaBatch)) {
+	m.mu.Lock()
+	m.onBatch = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) signal() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
 	}
 }
 
-// UpdateConfig 热更新额度与预算规则并触发一次静默刷新
 func (m *Manager) UpdateConfig(cfg config.Config) {
 	cloned := cfg.Clone()
-	select {
-	case m.cfgCh <- cloned:
-	default:
-		// 丢弃积压旧配置再写入最新配置
-		select {
-		case <-m.cfgCh:
-		default:
-		}
-		m.cfgCh <- cloned
-	}
-}
-
-// RefreshNow 触发一次立即刷新（忽略退避窗口，供前端手动刷新按钮调用）
-func (m *Manager) RefreshNow() {
-	select {
-	case m.refreshCh <- true:
-	default:
-	}
-}
-
-// Run 启动低频后台轮询循环（默认 5 分钟），随根 context 取消优雅退出
-func (m *Manager) Run(ctx context.Context) {
-	m.pollAll(ctx, true)
-
-	interval := m.currentInterval()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-
-		case nextCfg := <-m.cfgCh:
-			m.mu.Lock()
-			clear(m.backoff)
-			m.cfg = nextCfg
-			m.mu.Unlock()
-			nextInterval := m.currentInterval()
-			if nextInterval != interval {
-				interval = nextInterval
-				ticker.Reset(interval)
-			}
-			m.pollAll(ctx, true)
-
-		case force := <-m.refreshCh:
-			m.pollAll(ctx, force)
-
-		case <-ticker.C:
-			m.pollAll(ctx, false)
-		}
-	}
-}
-
-// PollOnce 同步执行一次全量评估并返回最新额度视图（供单元测试与首屏调用）
-func (m *Manager) PollOnce(ctx context.Context, force bool) []domain.QuotaItemView {
-	return m.pollAll(ctx, force)
-}
-
-func (m *Manager) currentInterval() time.Duration {
 	m.mu.Lock()
-	sec := m.cfg.QuotaPollIntervalSec
+	m.generation.Add(1)
+	cancel := m.cancel
+	m.latest = cloned
+	m.manual = false
+	pending := m.waiters
+	m.waiters = nil
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	reply(pending, nil)
+	m.signal()
+}
+
+func (m *Manager) RefreshNow() { m.RefreshWithFeedback() }
+
+func (m *Manager) RefreshWithFeedback() string {
+	m.mu.Lock()
+	m.manual = true
+	private := m.latest.PrivacyMode
+	m.mu.Unlock()
+	m.signal()
+	if private {
+		return "隐私模式下仅请求刷新本地预算，已跳过外部余额查询"
+	}
+	return "已请求刷新"
+}
+
+func (s *schedule) configure(cfg config.Config, gen uint64) {
+	old := make(map[string]config.QuotaRuleRecord)
+	for _, r := range s.cfg.QuotaRules {
+		old[r.ID] = r
+	}
+	for _, r := range cfg.QuotaRules {
+		prev := old[r.ID]
+		prev.Name, prev.WarnThreshold, prev.RedThreshold = r.Name, r.WarnThreshold, r.RedThreshold
+		if r.Enabled && prev == r && (r.Kind != config.QuotaKindLocalBudget || cfg.SourceRevision == s.cfg.SourceRevision) {
+			delete(old, r.ID)
+		}
+	}
+	for id := range old {
+		delete(s.lastValid, id)
+		delete(s.backoff, id)
+	}
+	s.cfg, s.gen = cfg, gen
+}
+
+func (s *schedule) interval() time.Duration {
+	sec := s.cfg.QuotaPollIntervalSec
 	if sec < 30 {
 		sec = config.DefaultQuotaPollIntervalSec
 	}
-	return time.Duration(sec) * time.Second
+	return time.Duration(min(sec, 86400)) * time.Second
 }
 
-func (m *Manager) pollAll(ctx context.Context, force bool) []domain.QuotaItemView {
-	m.mu.Lock()
-	cfg := m.cfg.Clone()
-	m.mu.Unlock()
-
-	if len(cfg.QuotaRules) == 0 {
-		if m.onUpdate != nil {
-			m.onUpdate(nil)
+func (s *schedule) dueAt(r config.QuotaRuleRecord, now time.Time) time.Time {
+	v, valid := s.lastValid[r.ID]
+	if b, failed := s.backoff[r.ID]; failed {
+		delay := s.interval()
+		if b.failures <= 5 {
+			delay = min(delay, maxBackoff, baseBackoff<<(b.failures-1))
 		}
+		if r.Kind == config.QuotaKindLocalBudget {
+			reset := budgetReset(r, b.at)
+			if !reset.After(now) {
+				return now
+			}
+			if retry := b.at.Add(baseBackoff); retry.Before(reset) {
+				return retry
+			}
+			return reset
+		}
+		return b.at.Add(delay)
+	}
+	if !valid {
+		return now
+	}
+	if r.Kind == config.QuotaKindLocalBudget {
+		return time.UnixMilli(min(v.UpdatedAtMs+60000, v.ResetAtMs))
+	}
+	return time.UnixMilli(v.UpdatedAtMs).Add(s.interval())
+}
+
+func (s *schedule) plan(now time.Time, manual, changed bool) ([]config.QuotaRuleRecord, time.Time) {
+	var rules []config.QuotaRuleRecord
+	var next time.Time
+	for _, r := range s.cfg.QuotaRules {
+		local := r.Kind == config.QuotaKindLocalBudget
+		if !r.Enabled || r.RepairReason != "" || !local && (s.cfg.PrivacyMode || !manual && !s.cfg.QuotaAutoPollEnabled) {
+			continue
+		}
+		due := s.dueAt(r, now)
+		if manual || changed && local || !due.After(now) {
+			rules = append(rules, r)
+		} else if next.IsZero() || due.Before(next) {
+			next = due
+		}
+	}
+	return rules, next
+}
+
+type observation struct {
+	view    domain.QuotaItemView
+	at      time.Time
+	failure quotaError
+}
+
+func budgetReset(rule config.QuotaRuleRecord, now time.Time) time.Time {
+	if rule.BudgetPeriod == config.BudgetPeriodMonthly {
+		return time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, now.Location())
+	}
+	return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+}
+
+// 周期截止时间也是批次的周期键；手动批次也不能延后本地跨期。
+func budgetBoundary(cfg config.Config, now time.Time) time.Time {
+	var next time.Time
+	for _, r := range cfg.QuotaRules {
+		if r.Enabled && r.RepairReason == "" && r.Kind == config.QuotaKindLocalBudget {
+			if end := budgetReset(r, now); next.IsZero() || end.Before(next) {
+				next = end
+			}
+		}
+	}
+	return next
+}
+
+type pollBatchResult struct {
+	boundary time.Time
+	gen      uint64
+	revision uint64
+	items    map[string]observation
+}
+
+func (m *Manager) execute(ctx context.Context, gen uint64, cfg config.Config, rules []config.QuotaRuleRecord, boundary time.Time) pollBatchResult {
+	result := pollBatchResult{boundary, gen, cfg.QuotaRevision, make(map[string]observation)}
+	for _, rule := range rules {
+		if ctx.Err() != nil || m.generation.Load() != gen {
+			break
+		}
+		var o observation
+		if rule.Kind == config.QuotaKindLocalBudget {
+			o.view, o.failure = m.evalLocalBudget(ctx, cfg, rule, m.clock())
+		} else {
+			var err error
+			o.view, err = m.fetchForGeneration(ctx, rule, m.clock(), gen)
+			if err != nil && !errors.As(err, &o.failure) {
+				o.failure = quotaError{code: networkError}
+			}
+		}
+		o.at = m.clock()
+		result.items[rule.ID] = o
+	}
+	return result
+}
+
+func (s *schedule) commit(result pollBatchResult, now time.Time) []domain.QuotaItemView {
+	var items []domain.QuotaItemView
+	for _, r := range s.cfg.QuotaRules {
+		if !r.Enabled || r.RepairReason != "" {
+			continue
+		}
+		local := r.Kind == config.QuotaKindLocalBudget
+		if o, attempted := result.items[r.ID]; attempted {
+			if o.failure.code != "" {
+				if local && s.lastValid[r.ID].ResetAtMs <= now.UnixMilli() {
+					delete(s.lastValid, r.ID)
+				}
+				s.backoff[r.ID] = ruleBackoffState{s.backoff[r.ID].failures + 1, o.at, o.failure}
+			} else {
+				delete(s.backoff, r.ID)
+				v := o.view
+				if local {
+					v.ValueState = domain.QuotaValueMissing
+					if v.Limit > 0 && v.UnknownCostRequests == 0 {
+						v.ValueState = domain.QuotaValueRatio
+					}
+					v.AttemptState, v.LastAttemptAtMs = domain.QuotaAttemptOK, v.UpdatedAtMs
+					v.ExpiresAtMs = min(v.ResetAtMs, v.UpdatedAtMs+120000)
+				} else {
+					v.UpdatedAtMs = o.at.UnixMilli()
+					v.ExpiresAtMs = o.at.Add(2 * s.interval()).UnixMilli()
+					v.AttemptState, v.LastAttemptAtMs = domain.QuotaAttemptOK, v.UpdatedAtMs
+				}
+				s.lastValid[r.ID] = v
+			}
+		}
+		v, ok := s.lastValid[r.ID]
+		if !ok {
+			v = domain.QuotaItemView{ID: r.ID, ProviderKind: r.Kind, Scope: r.Scope, Status: "unknown", ValueState: domain.QuotaValueMissing}
+		}
+		v.Name, v.WarnThreshold, v.RedThreshold, v.Revision = r.Name, r.WarnThreshold, r.RedThreshold, result.revision
+		if b, failed := s.backoff[r.ID]; failed {
+			if local {
+				v.ValueState = domain.QuotaValueMissing
+				v.Ratio = 0
+				v.Remaining = 0
+			}
+			v.Status, v.AttemptState = "error", domain.QuotaAttemptFailed
+			v.LastAttemptAtMs, v.ConsecutiveErrors = b.at.UnixMilli(), b.failures
+			v.ErrorCode, v.ErrorMessage = string(b.failure.code), b.failure.Error()
+		}
+		items = append(items, domain.ApplyQuotaFreshness(v, now.UnixMilli()))
+	}
+	return items
+}
+
+func reply(waiters []chan []domain.QuotaItemView, items []domain.QuotaItemView) {
+	for _, ch := range waiters {
+		ch <- append([]domain.QuotaItemView(nil), items...)
+	}
+}
+
+// PollOnce 可独立同步运行，也可合并到已启动的调度循环。
+func (m *Manager) PollOnce(ctx context.Context, force bool) []domain.QuotaItemView {
+	ch := make(chan []domain.QuotaItemView, 1)
+	if !m.acquire(ctx) {
 		return nil
 	}
-
-	now := m.clock()
-	results := make([]domain.QuotaItemView, 0, len(cfg.QuotaRules))
-
-	for _, rule := range cfg.QuotaRules {
-		if !rule.Enabled {
-			continue
-		}
-		if rule.Kind == config.QuotaKindLocalBudget {
-			results = append(results, m.evalLocalBudget(ctx, cfg, rule, now))
-			continue
-		}
-
-		// HTTP 只读查询：检查退避状态，失败时温和标红静默退避
-		m.mu.Lock()
-		bs := m.backoff[rule.ID]
-		if !force && bs != nil && now.Before(bs.nextTryAt) {
-			cached := bs.lastView
-			m.mu.Unlock()
-			results = append(results, cached)
-			continue
-		}
-		m.mu.Unlock()
-
-		view, err := m.fetchHTTPQuota(ctx, rule, now)
-		m.mu.Lock()
-		if err != nil {
-			if bs == nil {
-				bs = &ruleBackoffState{}
-				m.backoff[rule.ID] = bs
-			}
-			bs.failures++
-			delay := baseBackoff << minInt(bs.failures-1, 4)
-			if delay > maxBackoff {
-				delay = maxBackoff
-			}
-			bs.nextTryAt = now.Add(delay)
-			view = domain.QuotaItemView{
-				ID:            rule.ID,
-				Name:          rule.Name,
-				Scope:         rule.Scope,
-				ProviderKind:  rule.Kind,
-				Unit:          "usd",
-				WarnThreshold: rule.WarnThreshold,
-				RedThreshold:  rule.RedThreshold,
-				Status:        "error",
-				ErrorMessage:  err.Error(),
-				UpdatedAtMs:   now.UnixMilli(),
-			}
-			bs.lastView = view
-		} else {
-			delete(m.backoff, rule.ID)
-		}
-		m.mu.Unlock()
-		results = append(results, view)
+	m.waiters = append(m.waiters, ch)
+	m.manual = m.manual || force
+	start := m.running == nil
+	if start {
+		m.running = make(chan struct{})
+		m.standalone = true
 	}
-
-	for i := range results {
-		results[i].Revision = cfg.QuotaRevision
-		results[i].ExpiresAtMs = results[i].UpdatedAtMs + max(60_000, int64(cfg.QuotaPollIntervalSec)*2000)
+	m.mu.Unlock()
+	if start {
+		m.loop(ctx, true)
+	} else {
+		m.signal()
 	}
-	if m.onUpdate != nil {
-		m.onUpdate(results)
+	select {
+	case items := <-ch:
+		return items
+	case <-ctx.Done():
+		return nil
 	}
-	return results
 }
 
-func (m *Manager) evalLocalBudget(ctx context.Context, cfg config.Config, rule config.QuotaRuleRecord, now time.Time) domain.QuotaItemView {
-	var costUSD float64
-	var totalTokens int64
-	if m.budgetUsage != nil {
-		costUSD, totalTokens = m.budgetUsage(ctx, cfg, rule.BudgetPeriod, rule.Scope)
+// 独立 PollOnce 结束后再移交调度状态；成功返回时持有 mu。
+func (m *Manager) acquire(ctx context.Context) bool {
+	m.mu.Lock()
+	for m.standalone {
+		done := m.running
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-done:
+		}
+		m.mu.Lock()
 	}
+	return true
+}
 
-	used := costUSD
+func (m *Manager) Run(ctx context.Context) {
+	if !m.acquire(ctx) {
+		return
+	}
+	if m.running != nil {
+		m.mu.Unlock()
+		return
+	}
+	m.running = make(chan struct{})
+	m.mu.Unlock()
+	m.loop(ctx, false)
+}
+
+func (m *Manager) loop(ctx context.Context, once bool) {
+	s := &m.state
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	defer func() {
+		m.mu.Lock()
+		close(m.running)
+		m.running, m.standalone, m.cancel = nil, false, nil
+		pending := m.waiters
+		m.waiters = nil
+		m.mu.Unlock()
+		reply(pending, nil)
+	}()
+	initial := true
+	var lastBoundary time.Time
+	for ctx.Err() == nil {
+		m.mu.Lock()
+		gen := m.generation.Load()
+		changed := gen != s.gen
+		cfg := m.latest
+		manual, pending := m.manual, m.waiters
+		m.manual, m.waiters = false, nil
+		batchCtx, cancel := context.WithCancel(ctx)
+		m.cancel = cancel
+		m.mu.Unlock()
+		if changed {
+			s.configure(cfg, gen)
+		}
+		now := m.clock()
+		// 空闲唤醒与外部规则恰好同时到期时，也先提交本地新周期。
+		localFirst := !lastBoundary.IsZero() && !now.Before(lastBoundary)
+		lastBoundary = budgetBoundary(cfg, now)
+		rules, next := s.plan(now, manual, changed)
+		if localFirst && !lastBoundary.IsZero() {
+			// 中止的手动外联不重试；新到的刷新请求留到本地提交后。
+			if manual {
+				m.mu.Lock()
+				if gen == m.generation.Load() {
+					m.manual = true
+				}
+				m.mu.Unlock()
+			}
+			rules = nil
+			for _, r := range cfg.QuotaRules {
+				if r.Enabled && r.RepairReason == "" && r.Kind == config.QuotaKindLocalBudget {
+					rules = append(rules, r)
+				}
+			}
+		}
+		if !changed && !initial && !manual && len(pending) == 0 && len(rules) == 0 {
+			cancel()
+			var tick <-chan time.Time
+			if !next.IsZero() {
+				timer.Reset(next.Sub(now))
+				tick = timer.C
+			} else {
+				timer.Stop()
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.wake:
+			case <-tick:
+			}
+			continue
+		}
+		initial = false
+		done := make(chan pollBatchResult, 1)
+		var worker sync.WaitGroup
+		boundary := lastBoundary
+		var rollover <-chan time.Time
+		if !boundary.IsZero() {
+			timer.Reset(boundary.Sub(now))
+			rollover = timer.C
+		}
+		worker.Go(func() { done <- m.execute(batchCtx, gen, cfg, rules, boundary) })
+		var result pollBatchResult
+	waiting:
+		for {
+			select {
+			case <-rollover:
+				cancel()
+				rollover = nil
+			case result = <-done:
+				break waiting
+			case <-ctx.Done():
+				cancel()
+				worker.Wait()
+				reply(pending, nil)
+				return
+			case <-m.wake:
+				if gen != m.generation.Load() {
+					cancel()
+				}
+			}
+		}
+		worker.Wait()
+		cancel()
+		var items []domain.QuotaItemView
+		completed := m.clock()
+		m.mu.Lock()
+		m.cancel = nil
+		current := ctx.Err() == nil && result.gen == m.generation.Load() && result.revision == s.cfg.QuotaRevision
+		if current && !result.boundary.IsZero() && !completed.Before(result.boundary) {
+			// 等旧任务退出再开始下一批，跨期取消不更新失败计数。
+			m.waiters = append(m.waiters, pending...)
+			m.mu.Unlock()
+			continue
+		}
+		if current {
+			items = s.commit(result, completed)
+		}
+		fn := m.onBatch
+		m.mu.Unlock()
+		if current && result.gen == m.generation.Load() && ctx.Err() == nil {
+			// 无法用 int64 表示的版本不得截断成另一个合法批次。
+			if fn != nil {
+				if result.revision <= math.MaxInt64 {
+					fn(domain.QuotaBatch{Revision: int64(result.revision), Items: items})
+				}
+			} else if m.onUpdate != nil {
+				m.onUpdate(items)
+			}
+		} else {
+			items = nil
+		}
+		reply(pending, items)
+		if once {
+			return
+		}
+	}
+}
+
+func (m *Manager) evalLocalBudget(ctx context.Context, cfg config.Config, rule config.QuotaRuleRecord, now time.Time) (domain.QuotaItemView, quotaError) {
+	if m.budgetUsage == nil {
+		return domain.QuotaItemView{}, quotaError{code: budgetUnavailable}
+	}
+	usage, err := m.budgetUsage(ctx, cfg, rule.BudgetPeriod, rule.Scope)
+	if err != nil || usage.Truncated {
+		return domain.QuotaItemView{}, quotaError{code: budgetUnavailable}
+	}
+	observed := usage.ObservedAtMs
+	if observed == 0 {
+		observed = now.UnixMilli()
+	}
+	used := usage.CostUSD
 	unit := "usd"
 	if rule.BudgetMetric == config.BudgetMetricTokens {
-		used = float64(totalTokens)
+		if usage.TokenOverflow {
+			return domain.QuotaItemView{}, quotaError{code: budgetUnavailable}
+		}
+		used = float64(usage.TotalTokens)
 		unit = "tokens"
+		usage.UnknownCostRequests, usage.PartialCost = 0, false
 	}
 	limit := rule.BudgetLimit
 	ratio := 0.0
@@ -263,17 +553,15 @@ func (m *Manager) evalLocalBudget(ctx context.Context, cfg config.Config, rule c
 		}
 	}
 
-	// 计算自然日/自然月下次重置时间
-	loc := now.Location()
-	var resetAt time.Time
-	if rule.BudgetPeriod == config.BudgetPeriodMonthly {
-		resetAt = time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, loc)
-	} else {
-		resetAt = time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, loc)
-	}
+	resetAt := budgetReset(rule, now)
 
 	status := classifyQuotaStatus(ratio, rule.WarnThreshold, rule.RedThreshold)
+	if usage.UnknownCostRequests > 0 {
+		status = "unknown"
+		ratio, remaining = 0, 0
+	}
 	return domain.QuotaItemView{
+		UnknownCostRequests: usage.UnknownCostRequests, PartialCost: usage.PartialCost,
 		ID:            rule.ID,
 		Name:          rule.Name,
 		Scope:         rule.Scope,
@@ -287,51 +575,104 @@ func (m *Manager) evalLocalBudget(ctx context.Context, cfg config.Config, rule c
 		WarnThreshold: rule.WarnThreshold,
 		RedThreshold:  rule.RedThreshold,
 		Status:        status,
-		UpdatedAtMs:   now.UnixMilli(),
+		UpdatedAtMs:   observed,
+	}, quotaError{}
+}
+
+type ErrorCode string
+
+const (
+	invalidEndpoint   ErrorCode = "invalid_endpoint"
+	authRejected      ErrorCode = "auth_rejected"
+	httpStatus        ErrorCode = "http_status"
+	timeoutError      ErrorCode = "timeout"
+	budgetUnavailable ErrorCode = "budget_incomplete"
+	networkError      ErrorCode = "network_error"
+	parseFailed       ErrorCode = "parse_failed"
+	redirectBlocked   ErrorCode = "redirect_blocked"
+	privacyBlocked    ErrorCode = "privacy_blocked"
+)
+
+type quotaError struct {
+	code   ErrorCode
+	status int
+}
+
+func (e quotaError) Error() string {
+	switch e.code {
+	case budgetUnavailable:
+		return "预算扫描不完整，用量未知"
+	case invalidEndpoint:
+		return "查询地址不安全或格式无效"
+	case authRejected:
+		return "凭据被拒绝"
+	case httpStatus:
+		if e.status >= 100 && e.status <= 599 {
+			return fmt.Sprintf("接口返回 HTTP %d", e.status)
+		}
+	case timeoutError:
+		return "查询超时"
+	case parseFailed:
+		return "响应格式无法解析"
+	case redirectBlocked:
+		return "已拦截不安全跳转"
+	case privacyBlocked:
+		return "隐私模式下已跳过外部余额查询"
 	}
+	return "网络连接失败"
+}
+
+func transportFailure(ctx context.Context, err error) quotaError {
+	var timed interface{ Timeout() bool }
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timed) && timed.Timeout() {
+		return quotaError{code: timeoutError}
+	}
+	return quotaError{code: networkError}
 }
 
 func (m *Manager) resolveSecret(rule config.QuotaRuleRecord) (string, error) {
-	if envSpec := strings.TrimSpace(rule.SecretEnv); envSpec != "" {
-		envName := envSpec
-		if strings.HasPrefix(envName, "${") && strings.HasSuffix(envName, "}") {
-			envName = strings.TrimSpace(envName[2 : len(envName)-1])
+	var val string
+	var err error
+	switch {
+	case rule.SecretEnv != "":
+		name, invalid := config.QuotaEnvName(rule.SecretEnv)
+		if invalid != nil || rule.EncryptedSecret != "" {
+			return "", quotaError{code: authRejected}
 		}
-		if envName == "" {
-			return "", errors.New("环境变量名为空")
-		}
-		switch strings.ToUpper(envName) {
-		case "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CODEX_API_KEY", "GITHUB_TOKEN", "GH_TOKEN":
-			return "", errors.New("请使用该渠道专属的额度凭据")
-		}
-		val := strings.TrimSpace(m.envLookup(envName))
-		if val == "" {
-			return "", errors.New("未读取到额度环境变量")
-		}
-		return val, nil
-	}
-	if strings.TrimSpace(rule.EncryptedSecret) != "" {
+		val = m.envLookup(name)
+	case rule.EncryptedSecret != "":
 		if m.decrypt == nil {
-			return "", errors.New("当前环境未启用 DPAPI 解密器")
+			return "", quotaError{code: authRejected}
 		}
-		return m.decrypt(rule.EncryptedSecret)
+		val, err = m.decrypt(rule.EncryptedSecret)
+	default:
+		return "", nil
 	}
-	return "", nil
+	val = strings.TrimSpace(val)
+	if err != nil || val == "" || strings.ContainsAny(val, "\r\n") {
+		return "", quotaError{code: authRejected}
+	}
+	return val, nil
 }
 
 func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecord, now time.Time) (domain.QuotaItemView, error) {
+	return m.fetchForGeneration(ctx, rule, now, m.generation.Load())
+}
+
+func (m *Manager) fetchForGeneration(ctx context.Context, rule config.QuotaRuleRecord, now time.Time, gen uint64) (domain.QuotaItemView, error) {
 	endpoint := strings.TrimSpace(rule.Endpoint)
 	if endpoint == "" && rule.Kind == config.QuotaKindOpenRouter {
 		endpoint = "https://openrouter.ai/api/v1/key"
 	}
-	if err := validateReadOnlyEndpoint(endpoint); err != nil {
-		return domain.QuotaItemView{}, err
+	rule.Endpoint = endpoint
+	if err := config.ValidateQuotaRule(rule); err != nil {
+		if err == config.ErrQuotaAuth {
+			return domain.QuotaItemView{}, quotaError{code: authRejected}
+		}
+		return domain.QuotaItemView{}, quotaError{code: invalidEndpoint}
 	}
-
-	u, _ := url.Parse(endpoint)
-	if rule.Kind == config.QuotaKindOpenRouter && !isLoopback(u.Hostname()) && !strings.EqualFold(u.Host, "openrouter.ai") {
-		return domain.QuotaItemView{}, errors.New("OpenRouter 模板仅支持官方域名")
-	}
+	ctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+	defer cancel()
 	secret, err := m.resolveSecret(rule)
 	if err != nil {
 		return domain.QuotaItemView{}, err
@@ -340,18 +681,17 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 	// 严格只读 HTTP GET，绝不写回或刷新任何外部凭据
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return domain.QuotaItemView{}, fmt.Errorf("构造请求失败: %w", err)
+		return domain.QuotaItemView{}, quotaError{code: invalidEndpoint}
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Sidexis-ReadOnly-Observer/1.0")
 	if secret != "" {
-		for _, prefix := range []string{"sk-proj-", "sk-ant-", "AIza", "ghp_", "github_pat_"} {
-			if strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(secret, "Bearer ")), prefix) {
-				return domain.QuotaItemView{}, errors.New("请勿将官方凭据用于第三方额度查询")
+		for _, part := range strings.Fields(secret) {
+			for _, prefix := range []string{"sk-proj-", "sk-ant-", "AIza", "ghp_", "github_pat_"} {
+				if strings.HasPrefix(part, prefix) {
+					return domain.QuotaItemView{}, quotaError{code: authRejected}
+				}
 			}
-		}
-		if req.URL.Scheme != "https" && !isLoopback(req.URL.Hostname()) {
-			return domain.QuotaItemView{}, errors.New("携带凭据的远端请求必须使用 HTTPS")
 		}
 		headerName := strings.TrimSpace(rule.AuthHeader)
 		if headerName == "" {
@@ -365,40 +705,60 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 	}
 
 	client := *m.client
+	blocked := false
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-		if err := checkRedirect(next, via); err != nil {
-			return err
+		if ctx.Err() != nil || m.generation.Load() != gen {
+			return context.Canceled
 		}
-		if m.client.CheckRedirect != nil {
-			return m.client.CheckRedirect(next, via)
+		if checkRedirect(next, via) != nil {
+			blocked = true
+			return quotaError{code: redirectBlocked}
 		}
-		return nil
+		if m.client.CheckRedirect != nil && (m.client.CheckRedirect(next, via) != nil || checkRedirect(next, via) != nil) {
+			blocked = true
+			return quotaError{code: redirectBlocked}
+		}
+		if m.generation.Load() != gen {
+			return context.Canceled
+		}
+		return ctx.Err()
+	}
+	if ctx.Err() != nil || m.generation.Load() != gen {
+		return domain.QuotaItemView{}, transportFailure(ctx, ctx.Err())
 	}
 	resp, err := client.Do(req)
+	if blocked {
+		return domain.QuotaItemView{}, quotaError{code: redirectBlocked}
+	}
 	if err != nil {
-		return domain.QuotaItemView{}, errors.New("额度接口请求失败")
+		return domain.QuotaItemView{}, transportFailure(ctx, err)
 	}
 	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if len(body) > maxResponseBytes {
-		return domain.QuotaItemView{}, errors.New("额度响应过大")
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		return domain.QuotaItemView{}, quotaError{code: authRejected}
 	}
-	if err != nil {
-		return domain.QuotaItemView{}, fmt.Errorf("读取响应失败: %w", err)
+	if resp.StatusCode < 100 || resp.StatusCode > 599 {
+		return domain.QuotaItemView{}, quotaError{code: networkError}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return domain.QuotaItemView{}, fmt.Errorf("接口返回 HTTP %d", resp.StatusCode)
+		return domain.QuotaItemView{}, quotaError{httpStatus, resp.StatusCode}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil || ctx.Err() != nil {
+		return domain.QuotaItemView{}, transportFailure(ctx, err)
+	}
+	if len(body) > maxResponseBytes {
+		return domain.QuotaItemView{}, quotaError{code: parseFailed}
 	}
 
 	var parsed any
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return domain.QuotaItemView{}, fmt.Errorf("解析 JSON 失败: %w", err)
+		return domain.QuotaItemView{}, quotaError{code: parseFailed}
 	}
 
 	var used, limit, remaining float64
 	if ok, exists := extractAnyPath(parsed, "success"); exists && ok == false {
-		return domain.QuotaItemView{}, errors.New("渠道返回查询失败")
+		return domain.QuotaItemView{}, quotaError{code: parseFailed}
 	}
 	var resetAtMs int64
 	unit := "usd"
@@ -411,21 +771,19 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 	case config.QuotaKindCustomHTTP:
 		used, limit, remaining, resetAtMs, err = parseCustomHTTPQuota(parsed, rule)
 	default:
-		return domain.QuotaItemView{}, fmt.Errorf("不支持的额度模板: %s", rule.Kind)
+		return domain.QuotaItemView{}, quotaError{code: parseFailed}
 	}
-	if err != nil {
-		return domain.QuotaItemView{}, err
-	}
-
-	if used < 0 || limit < 0 || remaining < 0 || math.IsInf(limit, 0) {
-		return domain.QuotaItemView{}, errors.New("额度数值异常")
+	if err != nil || used < 0 || limit < 0 || remaining < 0 || math.IsInf(limit, 0) {
+		return domain.QuotaItemView{}, quotaError{code: parseFailed}
 	}
 	ratio := 0.0
 	if limit > 0 {
 		ratio = used / limit
 	}
 	status := classifyQuotaStatus(ratio, rule.WarnThreshold, rule.RedThreshold)
+	valueState := domain.QuotaValueRatio
 	if limit <= 0 || math.IsInf(ratio, 0) {
+		valueState = domain.QuotaValueExactOnly
 		status = "unknown"
 		ratio = 0
 	}
@@ -436,6 +794,7 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 		ID:            rule.ID,
 		Name:          rule.Name,
 		Scope:         rule.Scope,
+		ValueState:    valueState,
 		ProviderKind:  rule.Kind,
 		Unit:          unit,
 		Used:          used,
@@ -448,28 +807,6 @@ func (m *Manager) fetchHTTPQuota(ctx context.Context, rule config.QuotaRuleRecor
 		Status:        status,
 		UpdatedAtMs:   now.UnixMilli(),
 	}, nil
-}
-
-// validateReadOnlyEndpoint 仅允许 http/https 协议，支持 127.0.0.1/localhost 本地只读中转与远程 HTTPS
-func validateReadOnlyEndpoint(raw string) error {
-	if raw == "" {
-		return errors.New("未配置额度查询 URL")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("URL 格式无效: %w", err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return fmt.Errorf("仅支持 http/https 协议: %s", u.Scheme)
-	}
-	if u.User != nil {
-		return errors.New("禁止在额度 URL 中嵌入凭据")
-	}
-	if u.Hostname() == "" {
-		return errors.New("URL 缺少主机地址")
-	}
-	return nil
 }
 
 // parseOpenRouterQuota 解析 OpenRouter GET /api/v1/auth/key 响应结构
@@ -541,7 +878,8 @@ func parseCustomHTTPQuota(doc any, rule config.QuotaRuleRecord) (used, limit, re
 	if rule.RemainingPath != "" {
 		remaining, okR = extractFloatPath(doc, rule.RemainingPath)
 	}
-	if !(okU && okL || okU && okR || okL && okR) {
+	remainingOnly := okR && rule.UsedPath == "" && rule.LimitPath == ""
+	if !remainingOnly && !(okU && okL || okU && okR || okL && okR) {
 		return 0, 0, 0, 0, errors.New("自定义 JSON 路径未匹配到有效数值")
 	}
 	if !okU && okL && okR {
@@ -667,23 +1005,15 @@ func classifyQuotaStatus(ratio, warnT, redT float64) string {
 	return "ok"
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-func isLoopback(host string) bool {
-	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
-}
+func isLoopback(host string) bool { return config.IsQuotaLoopback(host) }
 
 func checkRedirect(next *http.Request, via []*http.Request) error {
 	if len(via) == 0 || len(via) >= 10 {
-		return errors.New("额度接口重定向次数异常")
+		return quotaError{code: redirectBlocked}
 	}
 	origin := via[0].URL
-	if next.URL.User != nil || next.URL.Scheme != origin.Scheme || !strings.EqualFold(next.URL.Host, origin.Host) {
-		return errors.New("禁止额度接口跨源或降级重定向")
+	if next.Context().Err() != nil || next.Method != http.MethodGet || config.ValidateQuotaEndpoint(next.URL.String()) != nil || next.URL.Scheme != origin.Scheme || !strings.EqualFold(next.URL.Host, origin.Host) {
+		return quotaError{code: redirectBlocked}
 	}
 	return nil
 }

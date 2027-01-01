@@ -3,6 +3,7 @@ package configsync
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -133,7 +134,6 @@ func TestExportAndApplySafeBundleExcludesAllSecretsAndPaths(t *testing.T) {
 			Kind:            config.QuotaKindOpenRouter,
 			Endpoint:        "https://openrouter.ai/api/v1/key",
 			EncryptedSecret: "TARGET_LOCAL_DPAPI_SECRET",
-			SecretEnv:       "TARGET_ENV",
 			WarnThreshold:   0.7,
 			RedThreshold:    0.9,
 		},
@@ -172,7 +172,7 @@ func TestExportAndApplySafeBundleExcludesAllSecretsAndPaths(t *testing.T) {
 	if len(merged.QuotaRules) != 2 {
 		t.Fatalf("合并后应保留本机独有规则并更新匹配模板，实际 %d 条", len(merged.QuotaRules))
 	}
-	if merged.QuotaRules[0].Name != "OpenRouter 余额" || merged.QuotaRules[0].EncryptedSecret != "TARGET_LOCAL_DPAPI_SECRET" || merged.QuotaRules[0].SecretEnv != "TARGET_ENV" {
+	if merged.QuotaRules[0].Name != "OpenRouter 余额" || merged.QuotaRules[0].EncryptedSecret != "TARGET_LOCAL_DPAPI_SECRET" || merged.QuotaRules[0].SecretEnv != "" {
 		t.Fatalf("匹配模板合并时丢失了目标机本地凭据: %+v", merged.QuotaRules[0])
 	}
 	if merged.QuotaRules[1].ID != "local-only" || merged.QuotaRules[1].EncryptedSecret != "LOCAL_ONLY_SECRET" {
@@ -189,6 +189,78 @@ func TestExportAndApplySafeBundleExcludesAllSecretsAndPaths(t *testing.T) {
 	}
 	if mergedTampered.QuotaRules[0].EncryptedSecret != "" || mergedTampered.QuotaRules[0].SecretEnv != "" {
 		t.Fatalf("远端篡改额度端点后不应继承本机凭据: %+v", mergedTampered.QuotaRules[0])
+	}
+}
+
+func TestV1LocalPolicyAndPausedTargets(t *testing.T) {
+	legacy := `{"version":1,"quotaPollIntervalSec":120,"quotaTemplates":[{"id":"q","name":"one","kind":"new_api","endpoint":"https://one.invalid","enabled":true,"authHeader":"Authorization"}]}`
+	b, err := ParseSafeBundle([]byte(legacy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseSafeBundle([]byte(`{"version":1,"quotaAutoPollEnabled":true}`)); err == nil {
+		t.Fatal("接受了 v1 未知字段")
+	}
+	base := config.DefaultConfig()
+	base.QuotaAutoPollEnabled = true
+	base.QuotaRules = []config.QuotaRuleRecord{{ID: "q", Name: "one", Enabled: true, Kind: config.QuotaKindNewAPI, Endpoint: "https://one.invalid", SecretEnv: "LOCAL_ENV"}}
+	out, _, err := ExportSafeBundle(base, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := MarshalSafeBundle(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old struct {
+		Version, QuotaPollIntervalSec                               int
+		ExportedAt, Currency, BackdropMode, Theme, DockEdge, Hotkey string
+		WarnThreshold, RedThreshold, ExchangeRate                   float64
+		AlwaysOnTop, DND, PrivacyMode, HideCost                     bool
+		ModelWindowOverrides, CustomPricing                         json.RawMessage
+		QuotaTemplates                                              []struct {
+			ID, Name, Scope, Kind, Endpoint, AuthHeader, UsedPath, LimitPath, RemainingPath, ResetAtPath, BudgetPeriod, BudgetMetric string
+			Enabled                                                                                                                  bool
+			BudgetLimit, WarnThreshold, RedThreshold                                                                                 float64
+		}
+	}
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&old); err != nil || old.Version != 1 || len(old.QuotaTemplates) != 1 || strings.Contains(string(raw), "LOCAL_ENV") {
+		t.Fatal(err, string(raw))
+	}
+	for _, field := range []string{"same", "id", "endpoint", "kind", "header"} {
+		tpl := b.QuotaTemplates[0]
+		switch field {
+		case "id":
+			tpl.ID = "new"
+		case "endpoint":
+			tpl.Endpoint = "https://two.invalid"
+		case "kind":
+			tpl.Kind = config.QuotaKindCustomHTTP
+		case "header":
+			tpl.AuthHeader = "X-Key"
+		}
+		bundle := b
+		bundle.QuotaTemplates = []QuotaRuleTemplate{tpl}
+		got, summary, err := ApplySafeBundleWithSummary(base, bundle)
+		if err != nil || !got.QuotaAutoPollEnabled || got.QuotaPollIntervalSec != 120 {
+			t.Fatal(err, got)
+		}
+		r := got.QuotaRules[0]
+		if field == "same" {
+			if !r.Enabled || r.SecretEnv != "LOCAL_ENV" || summary.PausedQuotaCount != 0 {
+				t.Fatal(r, summary)
+			}
+			continue
+		}
+		if r.Enabled || r.SecretEnv != "" || summary.PausedQuotaCount != 1 {
+			t.Fatal(field, r, summary)
+		}
+		again, err := ApplySafeBundle(got, bundle)
+		if err != nil || again.QuotaRules[0].Enabled {
+			t.Fatal(field, err)
+		}
 	}
 }
 

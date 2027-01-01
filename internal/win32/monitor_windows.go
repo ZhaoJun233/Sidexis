@@ -63,6 +63,25 @@ func mainHandle() uintptr {
 	}
 }
 
+// MainMoving 只查询本进程主窗口所属线程，不读取前台应用状态。
+func MainMoving() (bool, error) {
+	h := mainHandle()
+	if h == 0 {
+		return false, windows.ERROR_INVALID_WINDOW_HANDLE
+	}
+	tid, _, err := procWindowOwner.Call(h, 0)
+	if tid == 0 {
+		return false, err
+	}
+	var info windows.GUIThreadInfo
+	info.Size = uint32(unsafe.Sizeof(info))
+	if err := windows.GetGUIThreadInfo(uint32(tid), &info); err != nil {
+		return false, err
+	}
+	const guiInMoveSize = 0x0002
+	return info.Flags&guiInMoveSize != 0, nil
+}
+
 func MainBounds() (WorkArea, bool) {
 	var r winRect
 	ok, _, _ := procGetWindowRect.Call(mainHandle(), uintptr(unsafe.Pointer(&r)))

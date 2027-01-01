@@ -2,6 +2,7 @@ package domain
 
 import (
 	"math"
+	"math/bits"
 	"regexp"
 	"sort"
 	"strconv"
@@ -124,6 +125,27 @@ func ParseModelWindowTag(model string) int {
 	}
 }
 
+// MatchesModelFamily 只接受已知的模型族简称，不折叠版本或渠道前缀。
+func MatchesModelFamily(short, full string) bool {
+	short = strings.ToLower(short)
+	switch short {
+	case "sonnet", "opus", "haiku":
+		return strings.HasPrefix(strings.ToLower(full), "claude-"+short+"-")
+	}
+	return false
+}
+
+// BillingModel 仅去掉末尾的窗口标记，保留实际版本和渠道。
+func BillingModel(model string) string {
+	model = strings.TrimSpace(model)
+	if strings.HasSuffix(model, "]") {
+		if i := strings.LastIndexByte(model, '['); i > 0 && ParseModelWindowTag(model[i:]) > 0 {
+			return strings.TrimSpace(model[:i])
+		}
+	}
+	return model
+}
+
 // ResolveModelSpec 根据模型名、用户模型覆盖表和会话级覆盖计算上下文窗口与离线单价
 func ResolveModelSpec(model string, overrides map[string]int, sessionOverride int) ModelSpec {
 	return ResolveModelSpecWithNative(model, 0, overrides, sessionOverride)
@@ -183,12 +205,20 @@ func ResolveModelSpecWithNative(model string, nativeWindow int, overrides map[st
 	return spec
 }
 
+// AddTokens 对非负计数饱和相加，返回是否发生溢出。
+func AddTokens(total, n int64) (int64, bool) {
+	if n > math.MaxInt64-total {
+		return math.MaxInt64, true
+	}
+	return total + max(n, 0), false
+}
+
 // CalculateContextTokens 按统一口径计算当前上下文总占用 Token 数
 func CalculateContextTokens(input, cacheCreate, cacheRead, output int64) int64 {
-	total := clampNonNegative(input) +
-		clampNonNegative(cacheCreate) +
-		clampNonNegative(cacheRead) +
-		clampNonNegative(output)
+	total, _ := AddTokens(0, input)
+	for _, n := range [...]int64{cacheCreate, cacheRead, output} {
+		total, _ = AddTokens(total, n)
+	}
 	return total
 }
 
@@ -197,20 +227,20 @@ func CalculateCacheHitRate(input, cacheCreate, cacheRead int64) float64 {
 	in := clampNonNegative(input)
 	cc := clampNonNegative(cacheCreate)
 	cr := clampNonNegative(cacheRead)
-	denom := in + cc + cr
+	denom := float64(in) + float64(cc) + float64(cr)
 	if denom == 0 {
 		return 0
 	}
-	return float64(cr) / float64(denom)
+	return float64(cr) / denom
 }
 
-// ResolveModelPricing 按确定性顺序解析模型单价：用户自定义单价表优先于内置表，未命中返回 (零值, false)
-func ResolveModelPricing(model string, customRules []ModelPricingRule) (ModelPricing, bool) {
-	lower := strings.ToLower(strings.TrimSpace(model))
-	if lower == "" {
-		return ModelPricing{}, false
-	}
+// HasCustomPricing 判断本模型是否命中用户单价，避免无关规则覆盖原生费用。
+func HasCustomPricing(model string, rules []ModelPricingRule) bool {
+	_, ok := customPricing(strings.ToLower(strings.TrimSpace(model)), rules)
+	return ok
+}
 
+func customPricing(lower string, customRules []ModelPricingRule) (ModelPricing, bool) {
 	// 用户自定义单价规则按声明顺序做忽略大小写子串匹配，优先级高于内置表
 	for _, rule := range customRules {
 		needle := strings.ToLower(strings.TrimSpace(rule.Pattern))
@@ -227,6 +257,15 @@ func ResolveModelPricing(model string, customRules []ModelPricingRule) (ModelPri
 		}
 	}
 
+	return ModelPricing{}, false
+}
+
+// ResolveModelPricing 用户自定义单价表优先于内置表。
+func ResolveModelPricing(model string, customRules []ModelPricingRule) (ModelPricing, bool) {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if price, ok := customPricing(lower, customRules); ok {
+		return price, true
+	}
 	for _, rule := range builtinPricingRules {
 		for _, p := range rule.patterns {
 			if strings.Contains(lower, p) {
@@ -296,71 +335,209 @@ func ComputeSpeedSummary(items []RequestMetricView) SpeedSummaryView {
 	}
 }
 
+// SourceKindForAdapter accepts trusted adapter identities only.
+func SourceKindForAdapter(kind string) SourceKind {
+	k := SourceKind(strings.ToLower(strings.TrimSpace(kind)))
+	switch k {
+	case SourceClaude, SourceCodex, SourcePi, SourceGemini, SourceQwen, SourceCopilot, SourceAntigravity, SourceCursor, SourceOpenCode, SourceCline, SourceRoo, SourceKilo:
+		return k
+	}
+	return SourceOther
+}
+
+func NormalizeRequestStatus(status string) RequestStatus {
+	switch s := RequestStatus(strings.ToLower(strings.TrimSpace(status))); s {
+	case RequestOK, RequestError, RequestRateLimited:
+		return s
+	default:
+		return RequestUnknown
+	}
+}
+
+// SetAdapterIdentity stamps the envelope and nested evidence from trusted wiring.
+func (ev *SessionEvent) SetAdapterIdentity(kind, id string) {
+	ev.AdapterKind, ev.SourceID, ev.IsMock = kind, id, false
+	if p := ev.Error; p != nil {
+		p.AdapterKind, p.IsMock = kind, false
+		p.Message = ErrorSummary(p.Message)
+	}
+	if p := ev.ToolResult; p != nil {
+		p.AdapterKind, p.IsMock = kind, false
+		if p.IsError {
+			p.Summary = ErrorSummary(p.Summary)
+		}
+	}
+	if p := ev.RequestMetric; p != nil {
+		p.AdapterKind, p.IsMock = kind, false
+		p.Status = string(NormalizeRequestStatus(p.Status))
+		if p.Status == "error" || p.Status == "rate_limited" {
+			p.ErrorSummary = ErrorSummary(p.ErrorSummary)
+		} else {
+			p.ErrorSummary, p.ErrorCategory, p.HTTPCode = "", "", 0
+		}
+	}
+}
+
+func ErrorSummary(s string) string {
+	n := 0
+	for i := range s {
+		if n == 512 {
+			return s[:i]
+		}
+		n++
+	}
+	return s
+}
+
+var httpPrefix = regexp.MustCompile(`(?i)\b(exit\s+)?(?:http|status(?:code)?)(?:\s*[:=]\s*|\s+)([45][0-9]{2})\b`)
+var rateLimitText = regexp.MustCompile(`(?i)\b(?:too many requests|rate[ _-]limit(?:ed|_error)?|insufficient_quota|quota exceeded|overloaded_error)\b`)
+
+func SummaryHTTPCode(summary string) int {
+	for _, m := range httpPrefix.FindAllStringSubmatch(ErrorSummary(summary), -1) {
+		if m[1] != "" {
+			continue
+		} // Process exit status is not an HTTP status.
+		code, _ := strconv.Atoi(m[2])
+		return code
+	}
+	return 0
+}
+
+func IsRateLimit(code int, summary string) bool {
+	if code == 0 {
+		code = SummaryHTTPCode(summary)
+	}
+	return code == 429 || code == 529 || rateLimitText.MatchString(ErrorSummary(summary))
+}
+
+func CountRequestErrors(items []RequestMetricView) (counts ErrorCategoryCounts) {
+	for _, it := range items {
+		status := NormalizeRequestStatus(it.Status)
+		if status != RequestError && status != RequestRateLimited {
+			continue
+		}
+		switch it.ErrorCategory {
+		case ErrorContextLimit:
+			counts.ContextLimit++
+		case ErrorRateLimit:
+			counts.RateLimit++
+		case ErrorPermissionDenied:
+			counts.PermissionDenied++
+		case ErrorTimeout:
+			counts.Timeout++
+		case ErrorNetwork:
+			counts.Network++
+		case ErrorToolFailure:
+			counts.ToolFailure++
+		default:
+			counts.Other++
+		}
+	}
+	return counts
+}
+
+func timingStats(samples []int64) (avg, p95, maximum int64) {
+	n := len(samples)
+	if n == 0 {
+		return 0, 0, 0
+	}
+	var hi, lo uint64
+	for _, ms := range samples {
+		sum, carry := bits.Add64(lo, uint64(ms), 0)
+		lo = sum
+		hi += carry
+	}
+	mean, _ := bits.Div64(hi, lo, uint64(n))
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	// ceil(0.95*n) == n - floor(n/20).
+	return int64(mean), samples[n-n/20-1], samples[n-1]
+}
+
+// JSON 数字桥接到 JavaScript 时只保证 53 位整数精度。
+const MaxExactTokens int64 = 1<<53 - 1
+
+// BudgetUsage 仅在显示总量已饱和时重算原始整数，不把桥接上限用于核算。
+func (k QueryKPI) BudgetUsage(rows []RequestMetricView) BudgetUsage {
+	usage := BudgetUsage{CostUSD: k.TotalCostUSD, UnknownCostRequests: k.UnknownCostRequests, PartialCost: k.PartialCost, TotalTokens: k.TotalTokens}
+	if !k.TokensSaturated {
+		return usage
+	}
+	usage.TotalTokens = 0
+	for _, r := range rows {
+		for _, n := range [...]int64{r.InputTokens, r.CacheCreationTokens, r.CacheReadTokens, r.OutputTokens} {
+			usage.TotalTokens, usage.TokenOverflow = AddTokens(usage.TotalTokens, n)
+			if usage.TokenOverflow {
+				return usage
+			}
+		}
+	}
+	return usage
+}
+
 // ComputeQueryKPI 汇总请求明细集合的 KPI 指标（支持单会话与跨会话查询复用）
 func ComputeQueryKPI(items []RequestMetricView) QueryKPI {
 	if len(items) == 0 {
 		return QueryKPI{}
 	}
 	var (
-		totalCostUSD float64
-		hasAnyCost   bool
-		ttfts        []int64
-		sumTTFT      int64
-		durCount     int64
-		sumDur       int64
-		tpsCount     int64
-		sumTPS       float64
-		sumIn        int64
-		sumCC        int64
-		sumCR        int64
-		sumOut       int64
+		totalCostUSD                    float64
+		hasAnyCost                      bool
+		ttfts                           []int64
+		durations                       []int64
+		terminal, failures, unknownCost int
+		tpsCount                        int64
+		sumTPS                          float64
+		sumIn, sumCC, sumCR, sumOut     float64
 	)
 
 	for _, it := range items {
-		if it.HasCost {
-			totalCostUSD += it.CostUSD
+		switch NormalizeRequestStatus(it.Status) {
+		case RequestOK:
+			terminal++
+		case RequestError, RequestRateLimited:
+			terminal++
+			failures++
+		}
+		if it.HasCost && it.CostUSD >= 0 && !math.IsInf(it.CostUSD, 0) {
+			totalCostUSD = min(math.MaxFloat64, totalCostUSD+it.CostUSD)
 			hasAnyCost = true
+		} else {
+			unknownCost++
 		}
 		if it.TTFTMs > 0 {
 			ttfts = append(ttfts, it.TTFTMs)
-			sumTTFT += it.TTFTMs
 		}
 		if it.TotalDurationMs > 0 {
-			sumDur += it.TotalDurationMs
-			durCount++
+			durations = append(durations, it.TotalDurationMs)
 		}
 		if it.TokensPerSec > 0 && !math.IsNaN(it.TokensPerSec) && !math.IsInf(it.TokensPerSec, 0) {
 			sumTPS += it.TokensPerSec
 			tpsCount++
 		}
-		sumIn += clampNonNegative(it.InputTokens)
-		sumCC += clampNonNegative(it.CacheCreationTokens)
-		sumCR += clampNonNegative(it.CacheReadTokens)
-		sumOut += clampNonNegative(it.OutputTokens)
+		sumIn += float64(max(0, it.InputTokens))
+		sumCC += float64(max(0, it.CacheCreationTokens))
+		sumCR += float64(max(0, it.CacheReadTokens))
+		sumOut += float64(max(0, it.OutputTokens))
 	}
 
-	var avgTTFT, p95TTFT, avgDur int64
-	if len(ttfts) > 0 {
-		avgTTFT = sumTTFT / int64(len(ttfts))
-		sort.Slice(ttfts, func(i, j int) bool { return ttfts[i] < ttfts[j] })
-		p95Idx := int(math.Ceil(float64(len(ttfts))*0.95)) - 1
-		if p95Idx < 0 {
-			p95Idx = 0
-		}
-		if p95Idx >= len(ttfts) {
-			p95Idx = len(ttfts) - 1
-		}
-		p95TTFT = ttfts[p95Idx]
-	}
-	if durCount > 0 {
-		avgDur = sumDur / durCount
-	}
+	avgTTFT, p95TTFT, _ := timingStats(ttfts)
+	avgDur, p95Dur, maxDur := timingStats(durations)
+	errorRate := float64(failures) / float64(max(terminal, 1))
 	avgTPS := 0.0
 	if tpsCount > 0 {
 		avgTPS = sumTPS / float64(tpsCount)
 	}
 
+	denominator := sumIn + sumCC + sumCR
+	total := denominator + sumOut
+	hitRate := 0.0
+	if denominator > 0 {
+		hitRate = sumCR / denominator
+	}
 	return QueryKPI{
+		ErrorRequests: failures, ErrorRate: errorRate,
+		P95DurationMs: p95Dur, MaxDurationMs: maxDur,
+		UnknownCostRequests: unknownCost, PartialCost: hasAnyCost && unknownCost > 0,
 		TotalRequests:   len(items),
 		TotalCostUSD:    totalCostUSD,
 		HasCost:         hasAnyCost,
@@ -368,8 +545,9 @@ func ComputeQueryKPI(items []RequestMetricView) QueryKPI {
 		P95TTFTMs:       p95TTFT,
 		AvgDurationMs:   avgDur,
 		AvgTokensPerSec: avgTPS,
-		CacheHitRate:    CalculateCacheHitRate(sumIn, sumCC, sumCR),
-		TotalTokens:     sumIn + sumCC + sumCR + sumOut,
+		CacheHitRate:    hitRate,
+		TotalTokens:     int64(min(float64(MaxExactTokens), total)),
+		TokensSaturated: total > float64(MaxExactTokens),
 	}
 }
 

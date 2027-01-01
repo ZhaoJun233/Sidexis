@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import {
   CloudDownload,
   CloudUpload,
+  FolderCog,
   KeyRound,
   PlugZap,
+  RotateCcw,
   Save,
   ShieldAlert,
   Trash2,
@@ -32,7 +34,7 @@ export interface WebDAVSyncSettingsProps {
 
 const DEFAULT_REMOTE_PATH = 'sidexis/config-profile.v1.json';
 
-// 通用标准 WebDAV 非敏感偏好配置同步分区（远端强制 HTTPS，凭据走环境变量或 Windows DPAPI）
+// 通用标准 WebDAV 非敏感偏好配置同步分区（默认远端路径免手填，远端强制 HTTPS，凭据走 DPAPI 或环境变量）
 export function WebDAVSyncSettings({
   syncConfig,
   privacyMode,
@@ -41,8 +43,12 @@ export function WebDAVSyncSettings({
   onPushWebDAVSync,
   onPullWebDAVSync,
 }: WebDAVSyncSettingsProps) {
+  const initialRemotePath = privacyMode ? '' : syncConfig?.remotePath || '';
   const [endpoint, setEndpoint] = useState(privacyMode ? '' : syncConfig?.endpoint || '');
-  const [remotePath, setRemotePath] = useState(privacyMode ? '' : syncConfig?.remotePath || '');
+  const [remotePath, setRemotePath] = useState(initialRemotePath);
+  const [customPathOpen, setCustomPathOpen] = useState(
+    !privacyMode && Boolean(initialRemotePath && initialRemotePath !== DEFAULT_REMOTE_PATH),
+  );
   const [username, setUsername] = useState(privacyMode ? '' : syncConfig?.username || '');
   const [secretMode, setSecretMode] = useState<'dpapi' | 'env'>(
     !privacyMode && syncConfig?.secretEnv ? 'env' : 'dpapi',
@@ -155,7 +161,8 @@ export function WebDAVSyncSettings({
         setErrorMsg(error);
         return;
       }
-      setStatusMsg(result?.message || 'WebDAV 连接测试通过');
+      const base = result?.message || 'WebDAV 连接测试通过';
+      setStatusMsg(hasUnsavedChanges ? `${base}（点上传/拉取将自动保存修改）` : base);
     } finally {
       if (version === opVersion.current) setBusyAction(null);
     }
@@ -240,7 +247,7 @@ export function WebDAVSyncSettings({
   };
 
   const fieldCls =
-    'font-data min-w-0 w-full rounded-md border border-white/[0.14] bg-black/40 px-2.5 py-1.5 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8] outline-none focus:border-sky-400/60';
+    'font-data min-w-0 w-full rounded-md border border-white/[0.14] bg-[var(--sx-code-bg)] px-2.5 py-1.5 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8] outline-none focus:border-sky-400/60';
   const secondaryBtnCls =
     'inline-flex min-w-0 items-center justify-center gap-1 rounded-md border border-white/[0.14] bg-white/[0.06] px-2 py-1.5 text-[11.5px] font-medium text-[#E2E8F0] transition-colors hover:bg-white/[0.12]';
   const primaryBtnCls =
@@ -258,7 +265,7 @@ export function WebDAVSyncSettings({
         </div>
       ) : (
         <p className="text-[11.5px] leading-relaxed text-[#94A3B8]">
-          仅按白名单同步非敏感偏好（主题、阈值、单价与无凭据额度模板），远端强制 HTTPS，绝不同步本机路径、API 密钥、订阅摘要或会话别名。
+          仅按白名单同步非敏感偏好（主题、阈值、单价与无凭据模板），远端强制 HTTPS，绝不同步密钥、本机路径、订阅或会话别名。
         </p>
       )}
 
@@ -272,18 +279,8 @@ export function WebDAVSyncSettings({
           value={privacyMode ? '' : endpoint}
           onChange={(e) => setEndpoint(e.target.value)}
           placeholder={
-            privacyMode ? '隐私模式下已隐藏' : 'https://dav.example.com/dav（远端强制 HTTPS）'
+            privacyMode ? '隐私模式下已隐藏' : 'https://dav.example.com/dav'
           }
-          autoComplete="off"
-          className={fieldCls}
-        />
-
-        <input
-          type="text"
-          aria-label="WebDAV 远端文件路径"
-          value={privacyMode ? '' : remotePath}
-          onChange={(e) => setRemotePath(e.target.value)}
-          placeholder={privacyMode ? '隐私模式下已隐藏' : `远端路径（默认 ${DEFAULT_REMOTE_PATH}）`}
           autoComplete="off"
           className={fieldCls}
         />
@@ -327,7 +324,7 @@ export function WebDAVSyncSettings({
                     : '可选：密码 / 应用密码'
               }
               autoComplete="new-password"
-              className="font-data min-w-0 flex-1 rounded-md border border-white/[0.14] bg-black/40 px-2.5 py-1.5 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8] outline-none focus:border-sky-400/60"
+              className="font-data min-w-0 flex-1 rounded-md border border-white/[0.14] bg-[var(--sx-code-bg)] px-2.5 py-1.5 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8] outline-none focus:border-sky-400/60"
             />
           ) : (
             <input
@@ -337,10 +334,55 @@ export function WebDAVSyncSettings({
               onChange={(e) => setSecretEnv(e.target.value)}
               placeholder={privacyMode ? '隐私模式下已隐藏' : '${SIDEXIS_WEBDAV_PASSWORD}'}
               autoComplete="off"
-              className="font-data min-w-0 flex-1 rounded-md border border-white/[0.14] bg-black/40 px-2.5 py-1.5 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8] outline-none focus:border-sky-400/60"
+              className="font-data min-w-0 flex-1 rounded-md border border-white/[0.14] bg-[var(--sx-code-bg)] px-2.5 py-1.5 text-[12px] text-[#F8FAFC] placeholder-[#94A3B8] outline-none focus:border-sky-400/60"
             />
           )}
         </div>
+
+        {/* 远端路径免手填：默认使用 sidexis/config-profile.v1.json，按需展开自定义 */}
+        {!privacyMode && !customPathOpen ? (
+          <div className="flex items-center justify-between gap-1.5 rounded-md border border-white/[0.08] bg-black/20 px-2 py-1.5 text-[11px] text-[#94A3B8]">
+            <span title={DEFAULT_REMOTE_PATH} className="min-w-0 truncate">
+              默认路径：<span className="font-data text-[10.5px] text-[#CBD5E1]">{DEFAULT_REMOTE_PATH}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setCustomPathOpen(true)}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-sky-300 hover:bg-white/[0.08]"
+            >
+              <FolderCog className="h-3 w-3" />
+              自定义
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+              <span>远端同步文件路径（留空用默认路径）</span>
+              {!privacyMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRemotePath('');
+                    setCustomPathOpen(false);
+                  }}
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[#CBD5E1] hover:bg-white/[0.08]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  恢复默认
+                </button>
+              )}
+            </div>
+            <input
+              type="text"
+              aria-label="WebDAV 远端文件路径"
+              value={privacyMode ? '' : remotePath}
+              onChange={(e) => setRemotePath(e.target.value)}
+              placeholder={privacyMode ? '隐私模式下已隐藏' : DEFAULT_REMOTE_PATH}
+              autoComplete="off"
+              className={fieldCls}
+            />
+          </div>
+        )}
 
         {!privacyMode && (hasSavedPassword || savedSecretEnv || syncConfig?.lastSyncAtMs) && (
           <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-white/[0.08] bg-black/25 px-2 py-1.5 text-[11px] text-[#CBD5E1]">
@@ -380,14 +422,6 @@ export function WebDAVSyncSettings({
         )}
 
         <div className="grid grid-cols-2 gap-1.5">
-          <button type="button" onClick={() => void handleSave()} className={secondaryBtnCls}>
-            <Save className="h-3.5 w-3.5 shrink-0" />
-            {busyAction === 'save' ? '保存中…' : '保存配置'}
-          </button>
-          <button type="button" onClick={() => void handleTest()} className={secondaryBtnCls}>
-            <PlugZap className="h-3.5 w-3.5 shrink-0" />
-            {busyAction === 'test' ? '测试中…' : '测试连接'}
-          </button>
           <button type="button" onClick={() => void handlePush()} className={primaryBtnCls}>
             <CloudUpload className="h-3.5 w-3.5 shrink-0" />
             {busyAction === 'push' ? '上传中…' : '上传脱敏配置'}
@@ -396,7 +430,21 @@ export function WebDAVSyncSettings({
             <CloudDownload className="h-3.5 w-3.5 shrink-0" />
             {busyAction === 'pull' ? '拉取中…' : '拉取并合并'}
           </button>
+          <button type="button" onClick={() => void handleTest()} className={secondaryBtnCls}>
+            <PlugZap className="h-3.5 w-3.5 shrink-0" />
+            {busyAction === 'test' ? '测试中…' : '测试连接'}
+          </button>
+          <button type="button" onClick={() => void handleSave()} className={secondaryBtnCls}>
+            <Save className="h-3.5 w-3.5 shrink-0" />
+            {busyAction === 'save' ? '保存中…' : '保存配置'}
+          </button>
         </div>
+
+        {!privacyMode && hasUnsavedChanges && (
+          <div className="text-[11px] text-[#94A3B8]">
+            提示：直接点击「上传」或「拉取」会自动保存当前修改。
+          </div>
+        )}
       </fieldset>
 
       {!privacyMode && errorMsg && (

@@ -6,8 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 
+	"github.com/ZhaoJun233/sidexis/internal/domain"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -25,14 +30,35 @@ const (
 
 // SetAutoStart 在 HKCU\...\Run 中写入或删除开机自启动项（仅影响当前用户，免管理员权限）
 func SetAutoStart(enabled bool, exePath string) error {
-	key, _, err := registry.CreateKey(registry.CURRENT_USER, AutoStartRegistryPath, registry.SET_VALUE)
+	if !filepath.IsAbs(exePath) || strings.ContainsAny(exePath, `/"`) {
+		return errors.New("无法确认当前程序路径")
+	}
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, AutoStartRegistryPath, registry.SET_VALUE|registry.QUERY_VALUE)
 	if err != nil {
 		return fmt.Errorf("打开开机自启注册表失败: %w", err)
 	}
 	defer key.Close()
 
+	return changeAutoStart(key, enabled, exePath)
+}
+
+type runKey interface {
+	GetStringValue(string) (string, uint32, error)
+	SetStringValue(string, string) error
+	DeleteValue(string) error
+}
+
+func changeAutoStart(key runKey, enabled bool, exePath string) error {
+	// 写入前重新核对，避免便携版覆盖安装版或删除后来变更的登记。
+	state := readAutoStart(key, exePath)
+	if state.ReadOnly() {
+		return errors.New("启动项被其他程序占用或无法读取")
+	}
+	if enabled == (state == domain.AutoStartOwned) {
+		return nil
+	}
 	if !enabled {
-		err = key.DeleteValue(AutoStartValueName)
+		err := key.DeleteValue(AutoStartValueName)
 		if errors.Is(err, registry.ErrNotExist) {
 			return nil
 		}
@@ -42,36 +68,60 @@ func SetAutoStart(enabled bool, exePath string) error {
 		return nil
 	}
 
-	cleaned := strings.TrimSpace(exePath)
-	if cleaned == "" {
-		return errors.New("可执行文件路径为空，无法启用开机自启")
-	}
-	cmd := fmt.Sprintf(`"%s"`, cleaned)
+	cmd := fmt.Sprintf(`"%s"`, exePath)
 	if err := key.SetStringValue(AutoStartValueName, cmd); err != nil {
 		return fmt.Errorf("写入开机自启注册表项失败: %w", err)
 	}
 	return nil
 }
 
-// IsAutoStartEnabled 查询当前用户是否已注册 Sidexis 开机自启动
-func IsAutoStartEnabled() (bool, error) {
+// QueryAutoStart 只读对账，命令行含额外参数时不视为本程序所有。
+func QueryAutoStart(exePath string) domain.AutoStartState {
+	if exePath == "" {
+		return domain.AutoStartUnreadable
+	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, AutoStartRegistryPath, registry.QUERY_VALUE)
 	if err != nil {
-		if errors.Is(err, registry.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
+		return classifyAutoStart(exePath, "", err)
 	}
 	defer key.Close()
-
+	return readAutoStart(key, exePath)
+}
+func readAutoStart(key runKey, exePath string) domain.AutoStartState {
 	val, _, err := key.GetStringValue(AutoStartValueName)
+	return classifyAutoStart(exePath, val, err)
+}
+
+var compareOrdinal = windows.NewLazySystemDLL("kernel32.dll").NewProc("CompareStringOrdinal")
+
+// 与向导一致：仅接受 Windows 序数比较下的大小写差异，不使用语言学折叠。
+func sameRunCommand(value, expected string) bool {
+	a, err := windows.UTF16PtrFromString(value)
 	if err != nil {
-		if errors.Is(err, registry.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
+		return false
 	}
-	return strings.TrimSpace(val) != "", nil
+	b, err := windows.UTF16PtrFromString(expected)
+	if err != nil {
+		return false
+	}
+	result, _, _ := compareOrdinal.Call(uintptr(unsafe.Pointer(a)), 0xffffffff, uintptr(unsafe.Pointer(b)), 0xffffffff, 1)
+	return result == 2
+}
+
+func classifyAutoStart(exePath, val string, err error) domain.AutoStartState {
+	if errors.Is(err, registry.ErrNotExist) {
+		return domain.AutoStartAbsent
+	}
+	if err != nil || exePath == "" {
+		return domain.AutoStartUnreadable
+	}
+	if val == "" {
+		return domain.AutoStartAbsent
+	}
+	if filepath.IsAbs(exePath) && !strings.ContainsAny(exePath, `/"`) && sameRunCommand(val, `"`+exePath+`"`) {
+		return domain.AutoStartOwned
+	}
+	return domain.AutoStartConflict
 }
 
 // RegisterCustomProtocol 注册用户级 sidexis:// 协议处理器，使点击 Toast 通知可拉起并定位会话
@@ -128,19 +178,12 @@ func ParseProtocolSessionID(raw string) (string, bool) {
 	}
 
 	host := strings.ToLower(strings.TrimSpace(parsed.Host))
-	path := strings.Trim(parsed.Path, "/")
-
 	switch host {
 	case "session":
-		if path == "" {
-			return "", false
-		}
-		// 仅取第一段路径作为 sessionID，兼容末尾多余斜杠
-		first := strings.SplitN(path, "/", 2)[0]
-		if decoded, unescErr := url.PathUnescape(first); unescErr == nil && decoded != "" {
-			return decoded, true
-		}
-		return first, first != ""
+		// 在转义路径上取段，再解码一次，保留标识本身的斜杠和百分号。
+		first, _, _ := strings.Cut(strings.Trim(parsed.EscapedPath(), "/"), "/")
+		id, err := url.PathUnescape(first)
+		return id, err == nil && id != ""
 	default:
 		if id := strings.TrimSpace(parsed.Query().Get("session")); id != "" {
 			return id, true

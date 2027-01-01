@@ -40,6 +40,72 @@ export type CurrencyCode = 'USD' | 'CNY';
 export type QuotaRuleKind = 'new_api' | 'openrouter' | 'custom_http' | 'local_budget';
 
 export type QueryRange = 'current' | 'today' | '7d';
+export type ErrorCategory = 'rate_limit' | 'timeout' | 'network' | 'tool_failure' | 'permission_denied' | 'context_limit' | 'other';
+export type ErrorCategoryCounts = Record<ErrorCategory, number>;
+export type SourceKind = 'claude' | 'codex' | 'pi' | 'gemini' | 'qwen' | 'copilot' | 'antigravity' | 'cursor' | 'opencode' | 'cline' | 'roo' | 'kilo' | 'other';
+export type RequestStatus = 'ok' | 'error' | 'rate_limited' | 'unknown';
+export type RequestStatusCounts = Record<RequestStatus, number>;
+export type MetricsRange = QueryRange;
+export type MetricsFormat = 'json' | 'csv';
+export type MetricsMode = 'full' | 'filtered';
+export type MetricsScope = 'main' | 'subagent';
+
+export interface MetricsFilters {
+  excludeHidden: boolean;
+  sourceKind?: SourceKind;
+  modelQuery?: string;
+  scope?: MetricsScope;
+  status?: RequestStatus;
+  errorCategory?: ErrorCategory;
+}
+
+export interface MetricsExportRequest {
+  range: MetricsRange;
+  format: MetricsFormat;
+  mode: MetricsMode;
+  snapshotGeneration?: number;
+  filters?: MetricsFilters;
+}
+
+export interface MetricsAggregate {
+  totalRequests: number;
+  statusCounts: RequestStatusCounts;
+  errorCounts: ErrorCategoryCounts;
+  errorRequests: number;
+  errorRate: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  avgTtftMs: number;
+  p95TtftMs: number;
+  avgDurationMs: number;
+  p95DurationMs: number;
+  maxDurationMs: number;
+  avgTokensPerSec: number;
+  totalCostUsd?: number;
+  partialCost?: boolean;
+  unknownCostRequests?: number;
+}
+
+export interface SourceMetrics {
+  sourceKind: SourceKind;
+  totals: MetricsAggregate;
+}
+
+export interface MetricsSummary {
+  range: MetricsRange;
+  mode: MetricsMode;
+  generatedAtMs: number;
+  truncated: boolean;
+  totals: MetricsAggregate;
+  bySource?: SourceMetrics[];
+}
+
+export interface MetricsExportResult {
+  format: MetricsFormat;
+  snapshotGeneration: number;
+  truncated: boolean;
+  content: string;
+}
 
 export type AgentDiscoveryStatus =
   | 'available'
@@ -112,6 +178,7 @@ export interface QuotaRuleSummary {
   endpoint?: string;
   authHeader?: string;
   secretEnv?: string;
+  repairReason?: string;
   hasSecret: boolean;
   usedPath?: string;
   limitPath?: string;
@@ -171,6 +238,7 @@ export interface WebDAVSyncResult {
   syncedAtMs?: number;
   strippedSecrets?: number;
   skippedUnsafeItems?: number;
+  pausedQuotaCount?: number;
   mergedQuotaCount?: number;
   mergedPricingCount?: number;
   mergedWindowCount?: number;
@@ -188,6 +256,7 @@ export interface ConfigSummary {
   currency?: CurrencyCode | string;
   exchangeRate?: number;
   quotaRules?: QuotaRuleSummary[];
+  quotaAutoPollEnabled?: boolean;
   quotaPollIntervalSec?: number;
   webdavSync?: WebDAVSyncSummary;
   backdropMode: BackdropMode | string;
@@ -200,6 +269,7 @@ export interface ConfigSummary {
   dockEdge: DockEdge | string;
   hotkey: string;
   autoStart: boolean;
+  autoStartState?: 'owned' | 'absent' | 'conflict' | 'unreadable';
   mockMode: boolean;
 }
 
@@ -215,6 +285,7 @@ export interface ConfigPatch {
   currency?: CurrencyCode;
   exchangeRate?: number;
   quotaRules?: QuotaRulePatch[];
+  quotaAutoPollEnabled?: boolean;
   quotaPollIntervalSec?: number;
   webdavSync?: WebDAVSyncPatch;
   backdropMode?: BackdropMode;
@@ -256,6 +327,7 @@ export interface ContextMeterView {
   level: ContextLevel | string;
   warnThreshold: number;
   redThreshold: number;
+  tokensSaturated?: boolean;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCacheCreationTokens: number;
@@ -286,6 +358,7 @@ export interface SubagentView {
 }
 
 export interface LogEntry {
+  errorCategory?: ErrorCategory;
   id: string;
   kind: 'tool_call' | 'tool_result' | 'subagent' | 'compact' | 'error' | 'user_prompt' | string;
   timestampMs: number;
@@ -300,7 +373,20 @@ export interface LogEntry {
   isError: boolean;
 }
 
+export type QuotaValueState = 'missing' | 'value_only' | 'ratio';
+export type QuotaFreshness = 'unknown' | 'fresh' | 'expiring' | 'expired';
+export type QuotaAttemptState = 'none' | 'ok' | 'failed';
+
 export interface QuotaItemView {
+  unknownCostRequests?: number;
+  partialCost?: boolean;
+  valueState?: QuotaValueState;
+  freshness?: QuotaFreshness;
+  attemptState?: QuotaAttemptState;
+  errorCode?: string;
+  lastAttemptAtMs?: number;
+  consecutiveErrors?: number;
+  resetPassed?: boolean;
   accountId?: string;
   provider?: string;
   account?: string;
@@ -326,6 +412,9 @@ export interface QuotaItemView {
 }
 
 export interface RequestMetricView {
+  rowKey?: string;
+  sourceKind?: SourceKind;
+  errorCategory?: ErrorCategory;
   id: string;
   sessionId: string;
   sessionName: string;
@@ -366,6 +455,13 @@ export interface SpeedSummaryView {
 }
 
 export interface QueryKPI {
+  tokensSaturated?: boolean;
+  errorRequests?: number;
+  errorRate?: number;
+  p95DurationMs?: number;
+  maxDurationMs?: number;
+  unknownCostRequests?: number;
+  partialCost?: boolean;
   totalRequests: number;
   totalCostUsd: number;
   hasCost: boolean;
@@ -378,6 +474,8 @@ export interface QueryKPI {
 }
 
 export interface QueryResult {
+  snapshotGeneration?: number;
+  truncated?: boolean;
   range: QueryRange | string;
   generatedAtMs: number;
   kpi: QueryKPI;
@@ -407,6 +505,7 @@ export interface SessionView {
 }
 
 export interface AppSnapshot {
+  viewGeneration?: number;
   generatedAtMs: number;
   activeSessionId: string;
   pinned: boolean;
@@ -444,7 +543,8 @@ export const EMPTY_SNAPSHOT: AppSnapshot = {
     currency: 'USD',
     exchangeRate: 7.2,
     quotaRules: [],
-    quotaPollIntervalSec: 300,
+    quotaAutoPollEnabled: false,
+    quotaPollIntervalSec: 900,
     webdavSync: {
       hasPassword: false,
     },

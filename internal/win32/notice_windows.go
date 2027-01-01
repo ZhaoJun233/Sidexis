@@ -66,27 +66,28 @@ func noticeColor(rgb uintptr) uintptr {
 }
 
 func (s NoticeStyle) colors() noticePalette {
-	c := noticePalette{title: 0xf3f6fb, body: 0xcbd5e1, muted: 0xacb9cd, accent: 0x8ce6c8, border: 0x414956, divider: 0x37404e}
+	c := noticePalette{title: 0xf6f9ff, body: 0xd7e2f1, muted: 0xb0c1d8, accent: 0x8ce6c8, border: 0x3b4d68, divider: 0x2a3a52}
 	if s.Light {
-		c = noticePalette{title: 0x142137, body: 0x32465f, muted: 0x465b73, accent: 0x03634d, border: 0xb1bfd1, divider: 0xcbd6e3}
+		c = noticePalette{title: 0x0f1d33, body: 0x283e5c, muted: 0x455c7a, accent: 0x03634d, border: 0x9fb8d4, divider: 0xc8daec}
 	}
-	// 分层窗口的透明度也会影响文字，保留足够的底色以便在亮暗桌面上阅读。
+	// 分层窗口的透明度也会影响文字，保留足够的清透底色以便在亮暗桌面上清晰阅读。
 	switch s.Backdrop {
 	case "solid":
-		c.background, c.opacity = 0x191d25, 255
+		c.background, c.opacity = 0x0f1727, 255
 		if s.Light {
 			c.background = 0xffffff
 		}
 	case "glass":
-		c.background, c.opacity, c.blur = 0x202c3e, 218, 3
-		c.border, c.divider = 0x7189a5, 0x536780
+		c.background, c.opacity, c.blur = 0x13223a, 214, 4
+		c.border, c.divider = 0x6c8db8, 0x3d5474
 		if s.Light {
-			c.background, c.border, c.divider = 0xe4effc, 0x92abc7, 0xb2c8df
+			c.background, c.border, c.divider = 0xedf6ff, 0x8bb0d6, 0xbcd4eb
 		}
 	default:
-		c.background, c.opacity, c.blur = 0x1c222e, 239, 4
+		c.background, c.opacity, c.blur = 0x111c30, 236, 4
+		c.border, c.divider = 0x4f688b, 0x344966
 		if s.Light {
-			c.background = 0xf4f8fd
+			c.background, c.border = 0xf4f9ff, 0xa2bdd9
 		}
 	}
 	return c
@@ -102,12 +103,17 @@ func (p *noticeWindow) applyStyle(style NoticeStyle) error {
 	if ok, _, err := procLayerAlpha.Call(p.hwnd, 0, p.alpha(), 2); ok == 0 {
 		return err
 	}
-	// 与 Wails 的原生模糊接口保持一致，系统不支持时仍使用分层透明度。
+	// 与主窗口一致使用实时 Acrylic 模糊，系统不支持时仍使用分层透明度。
 	if procNoticeComposition.Find() == nil {
 		const accentPolicy = 19
 		policy := struct{ state, flags, color, animation uint32 }{state: p.palette.blur}
 		if policy.state == 4 {
-			policy.color = 0x66000000 | uint32(noticeColor(p.palette.background))
+			tintAlpha := uint32(0x44000000)
+			if p.style.Backdrop == "glass" {
+				tintAlpha = 0x22000000
+			}
+			policy.flags = accentFlagAllowGradient
+			policy.color = tintAlpha | uint32(noticeColor(p.palette.background))
 		}
 		data := struct {
 			attribute uint32
@@ -179,7 +185,7 @@ func (p *noticeWindow) px(v int) int { return (v*p.dpi + 48) / 96 }
 
 func (t *TrayHost) showNotice(req noticeRequest) error {
 	t.mu.RLock()
-	muted := t.closed || t.state.DND
+	muted := t.closed || t.state.DND || t.state.Private
 	appearance := t.state.NoticeStyle
 	t.mu.RUnlock()
 	if muted || req.ctx.Err() != nil {

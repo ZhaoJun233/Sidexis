@@ -181,11 +181,11 @@ func TestHideSessionFocusSwitchAndAutoResurfaceGuardrails(t *testing.T) {
 
 	// 护栏 1：历史回放内容事件（<= HiddenAtMs）绝不复活且不推告警
 	h.Events() <- domain.SessionEvent{
-		Source:     "claude",
-		SessionID:  "s1",
-		Type:       domain.EventError,
-		Timestamp:  hiddenAt, // 等于 HiddenAtMs，属于历史回放边界
-		Error:      &domain.ErrorPayload{Message: "历史错误不应唤醒"},
+		Source:    "claude",
+		SessionID: "s1",
+		Type:      domain.EventError,
+		Timestamp: hiddenAt, // 等于 HiddenAtMs，属于历史回放边界
+		Error:     &domain.ErrorPayload{Message: "历史错误不应唤醒"},
 	}
 	snap = h.GetSnapshot(ctx)
 	if len(snap.Sessions) != 1 {
@@ -244,6 +244,7 @@ func TestMockSessionAliasAndHideIsolatedInMemory(t *testing.T) {
 	go h.Run(ctx)
 
 	h.Events() <- domain.SessionEvent{
+		IsMock: true, AdapterKind: "mock",
 		Source:    "mock",
 		SessionID: "mock-1",
 		Type:      domain.EventSessionMeta,

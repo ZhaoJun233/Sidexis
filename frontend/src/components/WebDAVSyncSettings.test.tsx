@@ -5,7 +5,7 @@ import { SettingsView } from './SettingsView';
 import { WebDAVSyncSettings } from './WebDAVSyncSettings';
 
 describe('WebDAVSyncSettings 通用 WebDAV 配置同步分区', () => {
-  it('支持保存 DPAPI 加密凭据、保存后清空明文输入并支持清除已存密钥', async () => {
+  it('默认远端路径免手填，支持自定义路径、保存 DPAPI 凭据并清除已存密钥', async () => {
     const onUpdateConfig = vi.fn().mockResolvedValue(null);
     const { rerender } = render(
       <WebDAVSyncSettings
@@ -17,6 +17,11 @@ describe('WebDAVSyncSettings 通用 WebDAV 配置同步分区', () => {
         onPullWebDAVSync={vi.fn()}
       />,
     );
+
+    // 默认显示免手填远端路径提示，点击「自定义」才展开路径输入框
+    expect(screen.getByText('sidexis/config-profile.v1.json')).toBeInTheDocument();
+    expect(screen.queryByLabelText('WebDAV 远端文件路径')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '自定义' }));
 
     fireEvent.change(screen.getByLabelText('WebDAV 端点地址'), {
       target: { value: 'https://dav.example.com/dav' },
@@ -125,7 +130,8 @@ describe('WebDAVSyncSettings 通用 WebDAV 配置同步分区', () => {
       expect(screen.getByTestId('webdav-sync-status')).toHaveTextContent('WebDAV 连接测试通过');
     });
 
-    // 修改远端路径后直接点击上传：自动先保存修改，再执行上传
+    // 展开自定义路径并修改后直接点击上传：自动先保存修改，再执行上传
+    fireEvent.click(screen.getByRole('button', { name: '自定义' }));
     fireEvent.change(screen.getByLabelText('WebDAV 远端文件路径'), {
       target: { value: 'sidexis/custom.v1.json' },
     });
@@ -150,12 +156,13 @@ describe('WebDAVSyncSettings 通用 WebDAV 配置同步分区', () => {
     });
   });
 
-  it('隐私模式在 SettingsView 中完整隐藏敏感输入、禁用全部同步动作并丢弃晚到响应', async () => {
+  it('隐私模式在 SettingsView「同步与高级」分组中保持停留在当前页、完整隐藏敏感输入并丢弃晚到响应', async () => {
     const pendingTest: Array<(res: { result?: { action: string; message: string }; error?: string }) => void> = [];
     const onTestWebDAVSync = vi.fn(
-      () => new Promise<{ result?: { action: string; message: string }; error?: string }>((resolve) => {
-        pendingTest.push(resolve);
-      }),
+      () =>
+        new Promise<{ result?: { action: string; message: string }; error?: string }>((resolve) => {
+          pendingTest.push(resolve);
+        }),
     );
     const onPushWebDAVSync = vi.fn();
     const onPullWebDAVSync = vi.fn();
@@ -188,6 +195,7 @@ describe('WebDAVSyncSettings 通用 WebDAV 配置同步分区', () => {
     );
 
     const { container, rerender } = render(makeView(false));
+    fireEvent.click(screen.getByRole('tab', { name: '同步与高级' }));
     expect(screen.getByLabelText('WebDAV 端点地址')).toHaveValue('https://dav.secret.invalid/Users/Alice');
 
     // 发起测试连接并在返回前切换进入隐私模式
@@ -195,6 +203,7 @@ describe('WebDAVSyncSettings 通用 WebDAV 配置同步分区', () => {
     expect(onTestWebDAVSync).toHaveBeenCalledTimes(1);
 
     rerender(makeView(true));
+    // 隐私模式切换后仍停留在「同步与高级」分组，并立即清空敏感字段
     expect(screen.getByTestId('webdav-privacy-notice')).toBeInTheDocument();
     expect(container.innerHTML).not.toContain('dav.secret.invalid');
     expect(container.innerHTML).not.toContain('alice-sync');

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { requestRowKey, useExpandedRequest } from '../utils/requestRow';
 import {
   AlertTriangle,
   ArrowDown,
@@ -16,11 +17,13 @@ import {
 } from 'lucide-react';
 import type {
   CurrencyCode,
+  ErrorCategory,
   LogEntry,
   LogFilterKind,
   RequestMetricView,
 } from '../types/sidexis';
 import {
+  errorCategories,
   filterLogs,
   formatCostWithCurrency,
   formatLatencyMs,
@@ -30,9 +33,32 @@ import {
   shortModelName,
 } from '../utils/format';
 
+export function ErrorFilters({ categories, selected, onSelect, description }: {
+  categories: (ErrorCategory | undefined)[];
+  selected?: ErrorCategory;
+  onSelect: (value?: ErrorCategory) => void;
+  description: string;
+}) {
+  const counts = new Map<ErrorCategory, number>();
+  for (const category of categories) {
+    if (category) counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  return (
+    <div role="group" className="sx-error-filters" aria-label={description} title={description}>
+      {(Object.keys(errorCategories) as ErrorCategory[]).map(key => (
+        <button type="button" key={key} data-tone={errorCategories[key].tone} aria-pressed={selected === key}
+          onClick={() => onSelect(selected === key ? undefined : key)}>
+          {errorCategories[key].label} <span>{counts.get(key) ?? 0}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 const DETAIL_TRUNCATE_LIMIT = 4000;
 
 interface LogStreamProps {
+  privacyMode?: boolean;
   logs: LogEntry[];
   requests?: RequestMetricView[];
   currency?: CurrencyCode | string;
@@ -54,6 +80,7 @@ const FILTER_OPTIONS: { key: LogFilterKind; label: string }[] = [
 
 // 底部精简日志抽屉：单行清爽毛玻璃条目（点击才展开详情），支持一键折叠让主视图聚焦于统计仪表
 export function LogStream({
+  privacyMode = false,
   logs,
   requests = [],
   currency = 'USD',
@@ -70,7 +97,6 @@ export function LogStream({
   const [filterKind, setFilterKind] = useState<LogFilterKind>('all');
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const [expandedReqId, setExpandedReqId] = useState<string | null>(null);
   const [fullTextIds, setFullTextIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -80,10 +106,14 @@ export function LogStream({
   const [unreadCount, setUnreadCount] = useState(0);
   const prevCountRef = useRef(0);
 
-  const filteredLogs = useMemo(
-    () => filterLogs(logs, filterKind, selectedSubagentId),
+  const [category, setCategory] = useState<ErrorCategory>();
+  const retainedLogs = useMemo(
+    () => filterLogs(logs.slice(-500), filterKind, selectedSubagentId),
     [logs, filterKind, selectedSubagentId],
   );
+  const filteredLogs = useMemo(() => category && filterKind === 'errors'
+    ? retainedLogs.filter(entry => (entry.errorCategory || 'other') === category) : retainedLogs,
+  [category, filterKind, retainedLogs]);
 
   const filteredRequests = useMemo(() => {
     const list = selectedSubagentId
@@ -91,6 +121,7 @@ export function LogStream({
       : requests;
     return [...list].reverse();
   }, [requests, selectedSubagentId]);
+  const [expandedReqId, setExpandedReqId] = useExpandedRequest(filteredRequests);
 
   // 选中子 Agent 联动筛选时自动展开日志区
   useEffect(() => {
@@ -155,17 +186,32 @@ export function LogStream({
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const copyGeneration = useRef(0);
+  useLayoutEffect(() => {
+    setExpandedIds({});
+    setExpandedReqId(null);
+    setFullTextIds({});
+    setCopiedId(null);
+    setCopyFailed(false);
+    setCategory(undefined);
+    setFilterKind('all');
+    return () => { copyGeneration.current++; };
+  }, [privacyMode]);
   const handleCopy = async (entry: LogEntry) => {
+    if (privacyMode) return;
+    const generation = ++copyGeneration.current;
     const text = entry.rawPayload || entry.detail || `${entry.title}: ${entry.summary}`;
     try {
       await navigator.clipboard.writeText(text);
+      if (generation !== copyGeneration.current) return;
       setCopyFailed(false);
     } catch {
+      if (generation !== copyGeneration.current) return;
       setCopyFailed(true);
     }
     setCopiedId(entry.id);
     window.setTimeout(() => {
-      setCopiedId((cur) => (cur === entry.id ? null : cur));
+      if (generation === copyGeneration.current) setCopiedId((cur) => (cur === entry.id ? null : cur));
     }, 1400);
   };
 
@@ -245,7 +291,7 @@ export function LogStream({
                     key={opt.key}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => setFilterKind(opt.key)}
+                    onClick={() => { setFilterKind(opt.key); setCategory(undefined); }}
                     className={`rounded-md px-1.5 py-0.5 text-[11.5px] font-medium transition-colors duration-150 ${
                       active
                         ? 'bg-white/[0.15] text-[#F8FAFC]'
@@ -259,6 +305,11 @@ export function LogStream({
             </div>
           )}
         </div>
+
+        {!drawerCollapsed && drawerTab === 'logs' && filterKind === 'errors' && (
+          <ErrorFilters categories={retainedLogs.map(entry => entry.errorCategory || 'other')}
+            selected={category} onSelect={setCategory} description="仅统计当前会话保留的异常日志，再次点击取消筛选" />
+        )}
 
         {/* 子 Agent 联动筛选提示条 */}
         {!drawerCollapsed && selectedSubagentId && (
@@ -289,18 +340,19 @@ export function LogStream({
               </div>
             ) : (
               filteredRequests.map((r) => {
-                const isExp = expandedReqId === r.id;
-                const isErr = r.status !== 'ok';
+                const rowKey = requestRowKey(r);
+                const isExp = expandedReqId === rowKey;
+                const isErr = r.status === 'error' || r.status === 'rate_limited';
                 return (
                   <div
-                    key={r.id}
+                    key={rowKey}
                     className={`rounded-md transition-colors ${
                       isErr ? 'bg-rose-500/[0.10]' : 'hover:bg-white/[0.05]'
                     }`}
                   >
                     <button
                       type="button"
-                      onClick={() => setExpandedReqId(isExp ? null : r.id)}
+                      onClick={() => setExpandedReqId(isExp ? null : rowKey)}
                       aria-expanded={isExp}
                       className="flex w-full items-center gap-1.5 px-1.5 py-2 text-left text-[11.5px]"
                     >
@@ -338,7 +390,7 @@ export function LogStream({
                             <span>工具流 {formatLatencyMs(r.toolStreamMs || 0)}</span>
                           </div>
                         ) : null}
-                        {r.errorSummary && (
+                        {!privacyMode && r.errorSummary && (
                           <div className="text-rose-300">{r.errorSummary}</div>
                         )}
                       </div>
@@ -382,8 +434,8 @@ export function LogStream({
                 }
 
                 const isError = entry.isError || entry.kind === 'error';
-                const isExpanded = Boolean(expandedIds[entry.id]);
-                const rawDetail = entry.detail || entry.rawPayload || '';
+                const isExpanded = !privacyMode && Boolean(expandedIds[entry.id]);
+                const rawDetail = isExpanded ? entry.detail || entry.rawPayload || '' : '';
                 const isOverLimit = rawDetail.length > DETAIL_TRUNCATE_LIMIT;
                 const showFull = Boolean(fullTextIds[entry.id]);
                 const displayedDetail =
@@ -400,8 +452,9 @@ export function LogStream({
                   >
                     <button
                       type="button"
+                      disabled={privacyMode}
                       onClick={() => toggleExpand(entry.id)}
-                      title={`${entry.title} · ${entry.summary}`}
+                      title={privacyMode ? '隐私模式下已禁用展开与复制原文' : `${entry.title} · ${entry.summary}`}
                       aria-expanded={isExpanded}
                       className="sx-log-row flex w-full items-center gap-1.5 px-1.5 py-2 text-left"
                     >
@@ -411,7 +464,7 @@ export function LogStream({
                           isError ? 'text-rose-200' : 'text-[#F8FAFC]'
                         }`}
                       >
-                        {entry.title}
+                        {privacyMode ? (isError ? errorCategories[entry.errorCategory || 'other'].label : '日志') : entry.title}
                       </span>
                       <span className="min-w-0 flex-1 truncate text-[12.5px] text-[#CBD5E1]">
                         {entry.summary}
@@ -495,7 +548,7 @@ export function LogStream({
             type="button"
             data-testid="scroll-to-bottom-btn"
             onClick={scrollToBottom}
-            className="sx-reveal pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-sky-400/45 bg-[#11192A]/95 px-3.5 py-1.5 text-[12px] font-medium text-sky-100 shadow-[0_8px_24px_-4px_rgba(0,0,0,0.75)] backdrop-blur-md transition-colors hover:border-sky-400/65"
+            className="sx-reveal pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-sky-400/45 bg-[var(--sx-float)] px-3.5 py-1.5 text-[12px] font-medium text-sky-200 shadow-[0_8px_24px_-4px_rgba(0,0,0,0.45)] backdrop-blur-md transition-colors hover:border-sky-400/65"
           >
             <ArrowDown className="h-3.5 w-3.5" />
             <span>

@@ -4,6 +4,7 @@ import "time"
 
 // AppSnapshot 是推送给前端的完整只读视图快照
 type AppSnapshot struct {
+	ViewGeneration   uint64           `json:"viewGeneration"`
 	GeneratedAtMs    int64            `json:"generatedAtMs"`
 	ActiveSessionID  string           `json:"activeSessionId"`
 	Pinned           bool             `json:"pinned"`
@@ -99,6 +100,7 @@ type QuotaRuleSummary struct {
 	Endpoint      string  `json:"endpoint,omitempty"`
 	AuthHeader    string  `json:"authHeader,omitempty"`
 	SecretEnv     string  `json:"secretEnv,omitempty"`
+	RepairReason  string  `json:"repairReason,omitempty"`
 	HasSecret     bool    `json:"hasSecret"`
 	UsedPath      string  `json:"usedPath,omitempty"`
 	LimitPath     string  `json:"limitPath,omitempty"`
@@ -129,11 +131,24 @@ type WebDAVSyncResult struct {
 	SyncedAtMs         int64  `json:"syncedAtMs,omitempty"`
 	StrippedSecrets    int    `json:"strippedSecrets,omitempty"`
 	SkippedUnsafeItems int    `json:"skippedUnsafeItems,omitempty"`
+	PausedQuotaCount   int    `json:"pausedQuotaCount"`
 	MergedQuotaCount   int    `json:"mergedQuotaCount,omitempty"`
 	MergedPricingCount int    `json:"mergedPricingCount,omitempty"`
 	MergedWindowCount  int    `json:"mergedWindowCount,omitempty"`
 	Message            string `json:"message"`
 }
+
+// AutoStartState 只投影启动项归属，不包含路径。
+type AutoStartState string
+
+const (
+	AutoStartOwned      AutoStartState = "owned"
+	AutoStartAbsent     AutoStartState = "absent"
+	AutoStartConflict   AutoStartState = "conflict"
+	AutoStartUnreadable AutoStartState = "unreadable"
+)
+
+func (s AutoStartState) ReadOnly() bool { return s == AutoStartConflict || s == AutoStartUnreadable }
 
 // ConfigSummary 汇总前端渲染和设置页所需的当前偏好配置
 type ConfigSummary struct {
@@ -147,6 +162,7 @@ type ConfigSummary struct {
 	Currency             string                `json:"currency"`
 	ExchangeRate         float64               `json:"exchangeRate"`
 	QuotaRules           []QuotaRuleSummary    `json:"quotaRules"`
+	QuotaAutoPollEnabled bool                  `json:"quotaAutoPollEnabled"`
 	QuotaPollIntervalSec int                   `json:"quotaPollIntervalSec"`
 	WebDAVSync           WebDAVSyncSummary     `json:"webdavSync"`
 	BackdropMode         string                `json:"backdropMode"`
@@ -158,6 +174,7 @@ type ConfigSummary struct {
 	Collapsed            bool                  `json:"collapsed"`
 	DockEdge             string                `json:"dockEdge"`
 	Hotkey               string                `json:"hotkey"`
+	AutoStartState       AutoStartState        `json:"autoStartState,omitempty"`
 	AutoStart            bool                  `json:"autoStart"`
 	MockMode             bool                  `json:"mockMode"`
 }
@@ -183,6 +200,10 @@ type SessionSummary struct {
 
 // SessionView 是当前聚焦会话的完整观测详情
 type SessionView struct {
+	AdapterKind            string              `json:"-"`
+	SourceID               string              `json:"-"`
+	IsMock                 bool                `json:"-"`
+	SourceKind             SourceKind          `json:"sourceKind,omitempty"`
 	ID                     string              `json:"id"`
 	Source                 string              `json:"source"`
 	Name                   string              `json:"name"`
@@ -212,6 +233,7 @@ type ContextMeterView struct {
 	Level                    string  `json:"level"`
 	WarnThreshold            float64 `json:"warnThreshold"`
 	RedThreshold             float64 `json:"redThreshold"`
+	TokensSaturated          bool    `json:"tokensSaturated,omitempty"`
 	TotalInputTokens         int64   `json:"totalInputTokens"`
 	TotalOutputTokens        int64   `json:"totalOutputTokens"`
 	TotalCacheCreationTokens int64   `json:"totalCacheCreationTokens"`
@@ -244,18 +266,23 @@ type SubagentView struct {
 
 // LogEntry 描述底部精简日志流的单个高信噪比节点
 type LogEntry struct {
-	ID           string `json:"id"`
-	Kind         string `json:"kind"`
-	TimestampMs  int64  `json:"timestampMs"`
-	SubagentID   string `json:"subagentId,omitempty"`
-	SubagentName string `json:"subagentName,omitempty"`
-	Title        string `json:"title"`
-	Summary      string `json:"summary"`
-	Detail       string `json:"detail,omitempty"`
-	RawPayload   string `json:"rawPayload,omitempty"`
-	ToolUseID    string `json:"toolUseId,omitempty"`
-	ToolName     string `json:"toolName,omitempty"`
-	IsError      bool   `json:"isError"`
+	SourceID      string        `json:"-"`
+	SourceKind    SourceKind    `json:"sourceKind,omitempty"`
+	AdapterKind   string        `json:"-"`
+	IsMock        bool          `json:"-"`
+	ErrorCategory ErrorCategory `json:"errorCategory,omitempty"`
+	ID            string        `json:"id"`
+	Kind          string        `json:"kind"`
+	TimestampMs   int64         `json:"timestampMs"`
+	SubagentID    string        `json:"subagentId,omitempty"`
+	SubagentName  string        `json:"subagentName,omitempty"`
+	Title         string        `json:"title"`
+	Summary       string        `json:"summary"`
+	Detail        string        `json:"detail,omitempty"`
+	RawPayload    string        `json:"rawPayload,omitempty"`
+	ToolUseID     string        `json:"toolUseId,omitempty"`
+	ToolName      string        `json:"toolName,omitempty"`
+	IsError       bool          `json:"isError"`
 }
 
 // AlertKind 定义分级通知告警类别
@@ -279,59 +306,113 @@ type SubscriptionAccount struct {
 	Plan     string `json:"plan,omitempty"`
 }
 
+type QuotaValueState string
+
+const (
+	QuotaValueMissing   QuotaValueState = "missing"
+	QuotaValueExactOnly QuotaValueState = "value_only"
+	QuotaValueRatio     QuotaValueState = "ratio"
+)
+
+type QuotaFreshness string
+
+const (
+	QuotaFreshnessUnknown  QuotaFreshness = "unknown"
+	QuotaFreshnessFresh    QuotaFreshness = "fresh"
+	QuotaFreshnessExpiring QuotaFreshness = "expiring"
+	QuotaFreshnessExpired  QuotaFreshness = "expired"
+)
+
+type QuotaAttemptState string
+
+const (
+	QuotaAttemptNone   QuotaAttemptState = "none"
+	QuotaAttemptOK     QuotaAttemptState = "ok"
+	QuotaAttemptFailed QuotaAttemptState = "failed"
+)
+
+// 空批次也携带配置版本。
+type QuotaBatch struct {
+	Revision int64
+	Items    []QuotaItemView
+}
+
 // QuotaItemView 描述展示在额度条中的单条订阅额度或本地预算状态
 type QuotaItemView struct {
-	Revision      uint64  `json:"-"`
-	Provider      string  `json:"provider,omitempty"`
-	Account       string  `json:"account,omitempty"`
-	AccountID     string  `json:"accountId,omitempty"`
-	Source        string  `json:"source,omitempty"`
-	Models        string  `json:"models,omitempty"`
-	Shared        bool    `json:"shared,omitempty"`
-	ExpiresAtMs   int64   `json:"expiresAtMs,omitempty"`
-	ID            string  `json:"id"`
-	Name          string  `json:"name"`
-	Scope         string  `json:"scope"`
-	ProviderKind  string  `json:"providerKind"`
-	Unit          string  `json:"unit"`
-	Used          float64 `json:"used"`
-	Limit         float64 `json:"limit"`
-	Remaining     float64 `json:"remaining"`
-	Ratio         float64 `json:"ratio"`
-	ResetAtMs     int64   `json:"resetAtMs,omitempty"`
-	WarnThreshold float64 `json:"warnThreshold"`
-	RedThreshold  float64 `json:"redThreshold"`
-	Status        string  `json:"status"`
-	ErrorMessage  string  `json:"errorMessage,omitempty"`
-	UpdatedAtMs   int64   `json:"updatedAtMs"`
+	UnknownCostRequests int               `json:"unknownCostRequests,omitempty"`
+	PartialCost         bool              `json:"partialCost,omitempty"`
+	Revision            uint64            `json:"-"`
+	ValueState          QuotaValueState   `json:"valueState,omitempty"`
+	Freshness           QuotaFreshness    `json:"freshness,omitempty"`
+	AttemptState        QuotaAttemptState `json:"attemptState,omitempty"`
+	ErrorCode           string            `json:"errorCode,omitempty"`
+	LastAttemptAtMs     int64             `json:"lastAttemptAtMs,omitempty"`
+	ConsecutiveErrors   int               `json:"consecutiveErrors,omitempty"`
+	ResetPassed         bool              `json:"resetPassed"`
+	Provider            string            `json:"provider,omitempty"`
+	Account             string            `json:"account,omitempty"`
+	AccountID           string            `json:"accountId,omitempty"`
+	Source              string            `json:"source,omitempty"`
+	Models              string            `json:"models,omitempty"`
+	Shared              bool              `json:"shared,omitempty"`
+	ExpiresAtMs         int64             `json:"expiresAtMs,omitempty"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	Scope               string            `json:"scope"`
+	ProviderKind        string            `json:"providerKind"`
+	Unit                string            `json:"unit"`
+	Used                float64           `json:"used"`
+	Limit               float64           `json:"limit"`
+	Remaining           float64           `json:"remaining"`
+	Ratio               float64           `json:"ratio"`
+	ResetAtMs           int64             `json:"resetAtMs,omitempty"`
+	WarnThreshold       float64           `json:"warnThreshold"`
+	RedThreshold        float64           `json:"redThreshold"`
+	Status              string            `json:"status"`
+	ErrorMessage        string            `json:"errorMessage,omitempty"`
+	UpdatedAtMs         int64             `json:"updatedAtMs"`
 }
 
 // RequestMetricView 描述单次 LLM 请求的完整速度、Token 构成与费用视图
 type RequestMetricView struct {
-	ID                  string  `json:"id"`
-	SessionID           string  `json:"sessionId"`
-	SessionName         string  `json:"sessionName"`
-	Source              string  `json:"source"`
-	SubagentID          string  `json:"subagentId,omitempty"`
-	SubagentName        string  `json:"subagentName,omitempty"`
-	IsSubagent          bool    `json:"isSubagent"`
-	Model               string  `json:"model"`
-	TimestampMs         int64   `json:"timestampMs"`
-	TotalDurationMs     int64   `json:"totalDurationMs"`
-	TTFTMs              int64   `json:"ttftMs"`
-	TTFTApproximate     bool    `json:"ttftApproximate"`
-	ThinkingMs          int64   `json:"thinkingMs,omitempty"`
-	ToolStreamMs        int64   `json:"toolStreamMs,omitempty"`
-	TokensPerSec        float64 `json:"tokensPerSec"`
-	TokensPerSecApprox  bool    `json:"tokensPerSecApprox"`
-	InputTokens         int64   `json:"inputTokens"`
-	CacheCreationTokens int64   `json:"cacheCreationTokens"`
-	CacheReadTokens     int64   `json:"cacheReadTokens"`
-	OutputTokens        int64   `json:"outputTokens"`
-	CostUSD             float64 `json:"costUsd"`
-	HasCost             bool    `json:"hasCost"`
-	Status              string  `json:"status"`
-	ErrorSummary        string  `json:"errorSummary,omitempty"`
+	EstimatedDuration   bool          `json:"-"`
+	UsageAt             time.Time     `json:"-"`
+	InferredModel       bool          `json:"-"`
+	InclusiveInput      bool          `json:"-"`
+	RowKey              string        `json:"rowKey"`
+	EstimatedEnd        bool          `json:"-"`
+	CompletedAt         time.Time     `json:"-"`
+	SourceInstanceID    uint64        `json:"-"`
+	SourceRoot          string        `json:"-"`
+	AdapterKind         string        `json:"-"`
+	SourceID            string        `json:"-"`
+	IsMock              bool          `json:"-"`
+	SourceKind          SourceKind    `json:"sourceKind,omitempty"`
+	ErrorCategory       ErrorCategory `json:"errorCategory,omitempty"`
+	ID                  string        `json:"id"`
+	SessionID           string        `json:"sessionId"`
+	SessionName         string        `json:"sessionName"`
+	Source              string        `json:"source"`
+	SubagentID          string        `json:"subagentId,omitempty"`
+	SubagentName        string        `json:"subagentName,omitempty"`
+	IsSubagent          bool          `json:"isSubagent"`
+	Model               string        `json:"model"`
+	TimestampMs         int64         `json:"timestampMs"`
+	TotalDurationMs     int64         `json:"totalDurationMs"`
+	TTFTMs              int64         `json:"ttftMs"`
+	TTFTApproximate     bool          `json:"ttftApproximate"`
+	ThinkingMs          int64         `json:"thinkingMs,omitempty"`
+	ToolStreamMs        int64         `json:"toolStreamMs,omitempty"`
+	TokensPerSec        float64       `json:"tokensPerSec"`
+	TokensPerSecApprox  bool          `json:"tokensPerSecApprox"`
+	InputTokens         int64         `json:"inputTokens"`
+	CacheCreationTokens int64         `json:"cacheCreationTokens"`
+	CacheReadTokens     int64         `json:"cacheReadTokens"`
+	OutputTokens        int64         `json:"outputTokens"`
+	CostUSD             float64       `json:"costUsd"`
+	HasCost             bool          `json:"hasCost"`
+	Status              string        `json:"status"`
+	ErrorSummary        string        `json:"errorSummary,omitempty"`
 }
 
 // SpeedSummaryView 描述单个会话的速度概览指标
@@ -350,23 +431,165 @@ type SpeedSummaryView struct {
 
 // QueryKPI 描述跨会话宽查询视图的顶部汇总 KPI
 type QueryKPI struct {
-	TotalRequests   int     `json:"totalRequests"`
-	TotalCostUSD    float64 `json:"totalCostUsd"`
-	HasCost         bool    `json:"hasCost"`
-	AvgTTFTMs       int64   `json:"avgTtftMs"`
-	P95TTFTMs       int64   `json:"p95TtftMs"`
-	AvgDurationMs   int64   `json:"avgDurationMs"`
-	AvgTokensPerSec float64 `json:"avgTokensPerSec"`
-	CacheHitRate    float64 `json:"cacheHitRate"`
-	TotalTokens     int64   `json:"totalTokens"`
+	ErrorRequests       int     `json:"errorRequests"`
+	ErrorRate           float64 `json:"errorRate"`
+	P95DurationMs       int64   `json:"p95DurationMs"`
+	MaxDurationMs       int64   `json:"maxDurationMs"`
+	UnknownCostRequests int     `json:"unknownCostRequests"`
+	PartialCost         bool    `json:"partialCost"`
+	TotalRequests       int     `json:"totalRequests"`
+	TotalCostUSD        float64 `json:"totalCostUsd"`
+	HasCost             bool    `json:"hasCost"`
+	AvgTTFTMs           int64   `json:"avgTtftMs"`
+	P95TTFTMs           int64   `json:"p95TtftMs"`
+	AvgDurationMs       int64   `json:"avgDurationMs"`
+	AvgTokensPerSec     float64 `json:"avgTokensPerSec"`
+	CacheHitRate        float64 `json:"cacheHitRate"`
+	TokensSaturated     bool    `json:"tokensSaturated,omitempty"`
+	TotalTokens         int64   `json:"totalTokens"`
 }
 
 // QueryResult 描述无数据库只读跨会话查询的返回结果
 type QueryResult struct {
-	Range         string              `json:"range"`
-	GeneratedAtMs int64               `json:"generatedAtMs"`
-	KPI           QueryKPI            `json:"kpi"`
-	Items         []RequestMetricView `json:"items"`
+	WindowDayMs        int64               `json:"-"`
+	SnapshotGeneration uint64              `json:"snapshotGeneration"`
+	Truncated          bool                `json:"truncated"`
+	Range              string              `json:"range"`
+	GeneratedAtMs      int64               `json:"generatedAtMs"`
+	KPI                QueryKPI            `json:"kpi"`
+	Items              []RequestMetricView `json:"items"`
+}
+
+// 仅失败事件填写异常类别，成功或未知状态留空。
+type ErrorCategory string
+
+const (
+	ErrorRateLimit        ErrorCategory = "rate_limit"
+	ErrorTimeout          ErrorCategory = "timeout"
+	ErrorNetwork          ErrorCategory = "network"
+	ErrorToolFailure      ErrorCategory = "tool_failure"
+	ErrorPermissionDenied ErrorCategory = "permission_denied"
+	ErrorContextLimit     ErrorCategory = "context_limit"
+	ErrorOther            ErrorCategory = "other"
+)
+
+type ErrorCategoryCounts struct {
+	RateLimit        int `json:"rate_limit"`
+	Timeout          int `json:"timeout"`
+	Network          int `json:"network"`
+	ToolFailure      int `json:"tool_failure"`
+	PermissionDenied int `json:"permission_denied"`
+	ContextLimit     int `json:"context_limit"`
+	Other            int `json:"other"`
+}
+
+// 来源由适配器身份映射，禁止从显示名推断。
+type SourceKind string
+
+const (
+	SourceClaude      SourceKind = "claude"
+	SourceCodex       SourceKind = "codex"
+	SourcePi          SourceKind = "pi"
+	SourceGemini      SourceKind = "gemini"
+	SourceQwen        SourceKind = "qwen"
+	SourceCopilot     SourceKind = "copilot"
+	SourceAntigravity SourceKind = "antigravity"
+	SourceCursor      SourceKind = "cursor"
+	SourceOpenCode    SourceKind = "opencode"
+	SourceCline       SourceKind = "cline"
+	SourceRoo         SourceKind = "roo"
+	SourceKilo        SourceKind = "kilo"
+	SourceOther       SourceKind = "other"
+)
+
+type MetricsRange string
+type MetricsFormat string
+type MetricsMode string
+type MetricsScope string
+type RequestStatus string
+
+const (
+	MetricsRangeCurrent  MetricsRange  = "current"
+	MetricsRangeToday    MetricsRange  = "today"
+	MetricsRange7Days    MetricsRange  = "7d"
+	MetricsFormatJSON    MetricsFormat = "json"
+	MetricsFormatCSV     MetricsFormat = "csv"
+	MetricsModeFull      MetricsMode   = "full"
+	MetricsModeFiltered  MetricsMode   = "filtered"
+	MetricsScopeMain     MetricsScope  = "main"
+	MetricsScopeSubagent MetricsScope  = "subagent"
+	RequestOK            RequestStatus = "ok"
+	RequestError         RequestStatus = "error"
+	RequestRateLimited   RequestStatus = "rate_limited"
+	RequestUnknown       RequestStatus = "unknown"
+)
+
+// 空筛选字段表示不限。检索文本仅供匹配，不进入摘要。
+type MetricsFilters struct {
+	ExcludeHidden bool          `json:"excludeHidden"`
+	SourceKind    SourceKind    `json:"sourceKind,omitempty"`
+	ModelQuery    string        `json:"modelQuery,omitempty"`
+	Scope         MetricsScope  `json:"scope,omitempty"`
+	Status        RequestStatus `json:"status,omitempty"`
+	ErrorCategory ErrorCategory `json:"errorCategory,omitempty"`
+}
+
+// 筛选导出须匹配当前查询代次。隐私模式禁止所有导出。
+type MetricsExportRequest struct {
+	Range              MetricsRange    `json:"range"`
+	Format             MetricsFormat   `json:"format"`
+	Mode               MetricsMode     `json:"mode"`
+	SnapshotGeneration uint64          `json:"snapshotGeneration,omitempty"`
+	Filters            *MetricsFilters `json:"filters,omitempty"`
+}
+
+type RequestStatusCounts struct {
+	OK          int `json:"ok"`
+	Error       int `json:"error"`
+	RateLimited int `json:"rate_limited"`
+	Unknown     int `json:"unknown"`
+}
+
+// 单独声明导出字段，避免视图扩展时将明细带入摘要。
+type MetricsAggregate struct {
+	TotalRequests       int                 `json:"totalRequests"`
+	StatusCounts        RequestStatusCounts `json:"statusCounts"`
+	ErrorCounts         ErrorCategoryCounts `json:"errorCounts"`
+	ErrorRequests       int                 `json:"errorRequests"`
+	ErrorRate           float64             `json:"errorRate"`
+	TotalTokens         int64               `json:"totalTokens"`
+	TokensSaturated     bool                `json:"tokensSaturated,omitempty"`
+	CacheHitRate        float64             `json:"cacheHitRate"`
+	AvgTTFTMs           int64               `json:"avgTtftMs"`
+	P95TTFTMs           int64               `json:"p95TtftMs"`
+	AvgDurationMs       int64               `json:"avgDurationMs"`
+	P95DurationMs       int64               `json:"p95DurationMs"`
+	MaxDurationMs       int64               `json:"maxDurationMs"`
+	AvgTokensPerSec     float64             `json:"avgTokensPerSec"`
+	TotalCostUSD        *float64            `json:"totalCostUsd,omitempty"`
+	PartialCost         bool                `json:"partialCost,omitempty"`
+	UnknownCostRequests int                 `json:"unknownCostRequests,omitempty"`
+}
+
+type SourceMetrics struct {
+	SourceKind SourceKind       `json:"sourceKind"`
+	Totals     MetricsAggregate `json:"totals"`
+}
+
+type MetricsSummary struct {
+	Range         MetricsRange     `json:"range"`
+	Mode          MetricsMode      `json:"mode"`
+	GeneratedAtMs int64            `json:"generatedAtMs"`
+	Truncated     bool             `json:"truncated"`
+	Totals        MetricsAggregate `json:"totals"`
+	BySource      []SourceMetrics  `json:"bySource,omitempty"`
+}
+
+type MetricsExportResult struct {
+	Format             MetricsFormat `json:"format"`
+	SnapshotGeneration uint64        `json:"snapshotGeneration"`
+	Truncated          bool          `json:"truncated"`
+	Content            string        `json:"content"`
 }
 
 // AlertEvent 由 State Hub 产出并交由 Notifier 负责投递 Windows 通知

@@ -2,7 +2,7 @@ import { Bell, BellOff, GripHorizontal } from 'lucide-react';
 import { useWindowDrag } from '../hooks/useWindowDrag';
 import type { AppSnapshot } from '../types/sidexis';
 import { formatPercent, getContextLevelStyles } from '../utils/format';
-import { quotaState, type useQuotaSelection } from '../utils/quota';
+import { quotaLabel, quotaState, type useQuotaSelection } from '../utils/quota';
 
 interface CollapsedPillProps {
   selection: ReturnType<typeof useQuotaSelection>;
@@ -16,10 +16,12 @@ export function CollapsedPill({ snapshot, selection, onExpand }: CollapsedPillPr
   const drag = useWindowDrag(true);
   const { current, now } = selection;
   const quota = current && quotaState(current, now);
-  const remaining = quota?.ratio ?? null;
+  const remaining = quota?.usable ? quota.ratio : null;
+  const fallback = selection.missingSelection ? '所选额度池已移除' : quota?.expired && quota.ratio !== null
+    ? `订阅已过期（上次余量 ${formatPercent(quota.ratio)}）` : '无可用订阅比例';
   const ratio = remaining ?? session?.context.ratio ?? 0;
-  const metric = remaining !== null ? `${current.source} · ${current.provider} · ${current.account} · ${current.name} 剩余 ${formatPercent(remaining)}`
-    : `${quota?.expired ? '订阅已过期' : '无可用订阅比例'}${session ? ` · 上下文占用 ${formatPercent(ratio)}` : ''}`;
+  const metric = current && remaining !== null ? `${quotaLabel(current.source, current.provider, current.account, current.name)} 剩余 ${formatPercent(remaining)}`.trim()
+    : `${fallback}${session ? ` · 上下文占用 ${formatPercent(ratio)}` : ''}`;
   const level = session?.context.level ?? 'green';
   const styles = getContextLevelStyles(level);
   const fillPct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
@@ -61,7 +63,7 @@ export function CollapsedPill({ snapshot, selection, onExpand }: CollapsedPillPr
       <div
         className="flex min-h-0 w-full flex-1 flex-col items-center justify-between px-1.5 pt-0.5 pb-2"
       >
-        <div className={`flex flex-col items-center gap-1 ${remaining !== null ? quota.tone : session ? styles.text : 'text-slate-300'}`}>
+        <div className={`flex flex-col items-center gap-1 ${quota && remaining !== null ? quota.tone : session ? styles.text : 'text-slate-300'}`}>
           <span className="whitespace-nowrap text-[10px] leading-none">{remaining !== null ? '余量' : session ? '上下文' : '暂无'}</span>
           <div
             className="sx-pillar relative flex h-[42px] w-[9px] flex-col justify-end overflow-hidden rounded-full bg-white/10"

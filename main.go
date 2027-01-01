@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 
@@ -17,9 +18,16 @@ import (
 //go:embed all:frontend/dist
 var assets embed.FS
 
+var appVersion = "0.2.0"
+
 func main() {
+	version := flag.Bool("version", false, "打印产品版本并退出")
 	mockMode := flag.Bool("mock", false, "启用确定性 Mock 会话回放模式")
 	flag.Parse()
+	if *version {
+		fmt.Println("Sidexis", appVersion)
+		os.Exit(0)
+	}
 
 	// 支持通过 sidexis://session/<id> 冷启动并自动聚焦目标会话
 	initialSessionID, _ := win32.ExtractProtocolSessionIDFromArgs(os.Args[1:])
@@ -38,7 +46,7 @@ func main() {
 		Frameless:         true,
 		AlwaysOnTop:       true,
 		HideWindowOnClose: true,
-		BackgroundColour:  &options.RGBA{R: 15, G: 17, B: 23, A: 0},
+		BackgroundColour:  &options.RGBA{R: 7, G: 13, B: 25, A: 0},
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
@@ -51,7 +59,7 @@ func main() {
 		Windows: &windows.Options{
 			WebviewIsTransparent: true,
 			WindowIsTranslucent:  true,
-			BackdropType:         windows.Acrylic,
+			BackdropType:         windows.None,
 			Theme:                windows.Dark,
 		},
 		Bind: []any{

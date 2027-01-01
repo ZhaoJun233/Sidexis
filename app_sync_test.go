@@ -312,6 +312,14 @@ func TestAppWebDAVSyncEndToEndDPAPIAndWhitelistMerge(t *testing.T) {
 		t.Fatalf("B 机 WebDAV 同步记录异常: %+v", persistedB.WebDAVSync)
 	}
 
+	appB.mu.Lock()
+	appB.cfg.QuotaRules = nil
+	appB.mu.Unlock()
+	paused, err := appB.PullWebDAVSync()
+	if err != nil || paused.PausedQuotaCount != 1 || !strings.Contains(paused.Message, "暂停") || appB.GetSnapshot().Config.QuotaRules[0].Enabled {
+		t.Fatal("新增规则未暂停或反馈有误", paused, err)
+	}
+
 	// 7. 变更 WebDAV 端点时不得把旧 DPAPI 密文带到新端点
 	summaryChanged, err := appA.UpdateConfig(config.Patch{
 		WebDAVSync: &config.WebDAVSyncPatch{

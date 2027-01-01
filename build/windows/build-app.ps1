@@ -20,6 +20,16 @@ Push-Location $repoRoot
 try {
     $env:CGO_ENABLED = '0'
 
+    $version = (Get-Content -Raw wails.json | ConvertFrom-Json).info.productVersion
+    if ($version -isnot [string] -or $version -cnotmatch '\A(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}\z' -or
+        ($version.Split('.') | Where-Object { [double]$_ -gt 65535 })) {
+        throw '产品版本必须是适用于 Windows PE 的 major.minor.patch'
+    }
+    if ((Get-Content -Raw frontend/package.json | ConvertFrom-Json).version -cne $version) {
+        throw 'frontend/package.json 与 wails.json 版本不一致'
+    }
+    $subscription = 'github.com/ZhaoJun233/sidexis/internal/ingestion/subscription'
+    $ldflags = "-X main.appVersion=$version -X $subscription.clientVersion=$version"
     $buildArgs = @('build', '-platform', 'windows/amd64', '-trimpath', '-webview2', 'error')
     if ($SkipFrontend) {
         $buildArgs += '-s'
@@ -28,7 +38,7 @@ try {
     $trimmed = if ($DisableKiloOAuth) { '' } else { $KiloClientID.Trim() }
     if ($trimmed -ne '') {
         $uri = $null
-        if (-not [Uri]::TryCreate($trimmed, [UriKind]::Absolute, [ref]$uri) -or
+        if ($trimmed -match '[\s"'']' -or -not [Uri]::TryCreate($trimmed, [UriKind]::Absolute, [ref]$uri) -or
             $uri.Scheme -ne 'https' -or
             [string]::IsNullOrEmpty($uri.Host) -or
             -not [string]::IsNullOrEmpty($uri.UserInfo) -or
@@ -38,14 +48,15 @@ try {
             $uri.Host -in @('localhost', '127.0.0.1', '::1')) {
             throw "KiloClientID 必须是公网可访问且不含凭据/查询参数的 HTTPS 静态文档 URL: $trimmed"
         }
-        $ldflags = "-X github.com/ZhaoJun233/sidexis/internal/ingestion/subscription.kiloClientID=$trimmed"
-        $buildArgs += @('-ldflags', $ldflags)
+        $ldflags += " -X $subscription.kiloClientID=$trimmed"
         Write-Host "已启用构建期 Kilo OAuth 客户端元数据注入: $trimmed"
     } else {
         Write-Host '未指定 KiloClientID，使用默认关闭配置构建（Kilo 登录入口保持关闭）。'
     }
 
+    $buildArgs += @('-ldflags', $ldflags)
     & wails @buildArgs
+    if ($LASTEXITCODE) { throw "Wails 构建失败: $LASTEXITCODE" }
 
     $exe = Join-Path $repoRoot 'build/bin/sidexis.exe'
     $info = go version -m $exe
@@ -54,5 +65,6 @@ try {
     }
     Write-Host "构建完成: $exe"
 } finally {
+    $env:CGO_ENABLED = '0'
     Pop-Location
 }

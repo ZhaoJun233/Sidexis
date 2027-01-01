@@ -5,7 +5,80 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ZhaoJun233/sidexis/internal/domain"
 )
+
+func TestStableSubscriptionPoolIdentity(t *testing.T) {
+	cfg := DefaultConfig()
+	now := time.Now().UTC()
+	account := ""
+	refresh := func(names ...string) map[string]string {
+		now = now.Add(time.Second)
+		var pools []string
+		for _, name := range names {
+			value := "17"
+			if name == "Week" {
+				value = "86"
+			}
+			pools = append(pools, `{"pool":"`+name+`","remaining":`+value+`,"unit":"percent"}`)
+		}
+		doc := `{"provider":"Antigravity","account":"work","observedAt":"` + now.Format(time.RFC3339Nano) + `","pools":[` + strings.Join(pools, ",") + `]}`
+		if err := cfg.ChangeSubscription(SubscriptionChange{ID: account, Document: doc}, now); err != nil {
+			t.Fatal(err)
+		}
+		sub := cfg.Subscriptions[0]
+		account = sub.ID
+		ids := map[string]string{}
+		private := domain.RedactSnapshot(domain.AppSnapshot{Quotas: sub.Pools})
+		for i, q := range sub.Pools {
+			ids[q.Name] = q.ID
+			if q.ID != private.Quotas[i].ID || strings.Contains(q.ID, q.Name) {
+				t.Fatal(q.ID)
+			}
+		}
+		return ids
+	}
+	original := refresh("Hour", "Week")
+	for _, ids := range []map[string]string{refresh("Hour", "Week"), refresh("Week", "Hour"), refresh("NewPool", "Week", "Hour"), refresh("Hour")} {
+		if ids["Hour"] != original["Hour"] {
+			t.Fatal(ids)
+		}
+	}
+	if ids := refresh("Week"); ids["Week"] == original["Hour"] || ids["Week"] == original["Week"] {
+		t.Fatal(ids)
+	}
+	if ids := refresh("Hour", "Week"); ids["Hour"] == original["Hour"] {
+		t.Fatal(ids)
+	}
+}
+
+func TestSubscriptionValuePresenceAndRestart(t *testing.T) {
+	cfg := DefaultConfig()
+	doc := `{"provider":"Antigravity","account":"work","observedAt":"2026-12-11T11:48:00Z","pools":[{"pool":"A","remaining":null,"unit":"percent"},{"pool":"B","remaining":0,"unit":"percent"},{"pool":"C","remaining":0,"unit":"credits","limit":null}]}`
+	if err := cfg.ChangeSubscription(SubscriptionChange{Document: doc}, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []domain.QuotaValueState{domain.QuotaValueMissing, domain.QuotaValueRatio, domain.QuotaValueExactOnly} {
+		v := cfg.Subscriptions[0].Pools[i]
+		if v.ValueState != want || v.Freshness != domain.QuotaFreshnessExpiring || v.AttemptState != domain.QuotaAttemptNone || v.Remaining != 0 || i == 1 && v.Ratio != 1 {
+			t.Fatal(v)
+		}
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored Config
+	if err := json.Unmarshal(raw, &restored); err != nil {
+		t.Fatal(err)
+	}
+	restored.Normalize()
+	v := restored.Subscriptions[0].Pools[0]
+	if v.ValueState != domain.QuotaValueMissing || v.Freshness != domain.QuotaFreshnessUnknown || v.UpdatedAtMs != 0 {
+		t.Fatal(v)
+	}
+}
 
 func TestSubscriptionImportRefreshRemove(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)

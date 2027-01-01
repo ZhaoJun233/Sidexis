@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -246,8 +245,16 @@ func ParseSafeBundle(raw []byte) (SafeConfigBundle, error) {
 
 // ApplySafeBundle 将脱敏同步包安全合并入本地配置，严格保留本机路径、订阅账号、会话别名与本地 DPAPI 密文
 func ApplySafeBundle(base config.Config, b SafeConfigBundle) (config.Config, error) {
+	next, _, err := ApplySafeBundleWithSummary(base, b)
+	return next, err
+}
+
+type MergeSummary struct{ PausedQuotaCount int }
+
+func ApplySafeBundleWithSummary(base config.Config, b SafeConfigBundle) (config.Config, MergeSummary, error) {
+	var summary MergeSummary
 	if err := ValidateBundle(b); err != nil {
-		return config.Config{}, err
+		return config.Config{}, summary, err
 	}
 	next := base.Clone()
 	next.WarnThreshold = b.WarnThreshold
@@ -298,9 +305,17 @@ func ApplySafeBundle(base config.Config, b SafeConfigBundle) (config.Config, err
 			WarnThreshold: tpl.WarnThreshold,
 			RedThreshold:  tpl.RedThreshold,
 		}
-		if local, ok := localByID[tpl.ID]; ok && sameQuotaCredentialTarget(local, tpl) {
+		local, exists := localByID[tpl.ID]
+		if exists && sameQuotaCredentialTarget(local, tpl) {
 			rec.EncryptedSecret = local.EncryptedSecret
 			rec.SecretEnv = local.SecretEnv
+			// 再次拉取也不能代替本机确认。
+			if rec.Kind != config.QuotaKindLocalBudget && !local.Enabled {
+				rec.Enabled = false
+			}
+		} else if rec.Kind != config.QuotaKindLocalBudget || exists && local.Kind != config.QuotaKindLocalBudget {
+			rec.Enabled = false
+			summary.PausedQuotaCount++
 		}
 		consumed[tpl.ID] = struct{}{}
 		mergedRules = append(mergedRules, rec)
@@ -312,13 +327,13 @@ func ApplySafeBundle(base config.Config, b SafeConfigBundle) (config.Config, err
 	}
 	next.QuotaRules = mergedRules
 	next.Normalize()
-	return next, nil
+	return next, summary, nil
 }
 
 func sameQuotaCredentialTarget(local config.QuotaRuleRecord, tpl QuotaRuleTemplate) bool {
 	localKind := strings.ToLower(strings.TrimSpace(local.Kind))
 	tplKind := strings.ToLower(strings.TrimSpace(tpl.Kind))
-	if localKind != tplKind {
+	if local.ID != tpl.ID || localKind != tplKind {
 		return false
 	}
 	localEndpoint := strings.TrimSpace(local.Endpoint)
@@ -353,25 +368,11 @@ func validateQuotaTemplate(tpl QuotaRuleTemplate) error {
 		tpl.ResetAtPath, tpl.BudgetPeriod, tpl.BudgetMetric,
 	} {
 		if containsSensitiveText(s) {
-			return fmt.Errorf("额度模板 %q 包含敏感文本或本机路径", tpl.ID)
+			return errors.New("额度模板包含敏感文本或本机路径")
 		}
 	}
 	if tpl.Endpoint != "" {
-		u, err := url.Parse(tpl.Endpoint)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
-			return fmt.Errorf("额度模板 %q 的端点格式不安全", tpl.ID)
-		}
-		if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
-			return fmt.Errorf("额度模板 %q 的远端端点必须使用 HTTPS", tpl.ID)
-		}
-		for key := range u.Query() {
-			lower := strings.ToLower(key)
-			if strings.Contains(lower, "key") || strings.Contains(lower, "token") ||
-				strings.Contains(lower, "secret") || strings.Contains(lower, "pass") ||
-				strings.Contains(lower, "auth") {
-				return fmt.Errorf("额度模板 %q 的 URL 查询参数疑似包含凭据", tpl.ID)
-			}
-		}
+		return config.ValidateQuotaEndpoint(tpl.Endpoint)
 	}
 	return nil
 }

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +19,18 @@ type LineContext struct {
 	SubagentID   string
 	LogPath      string
 	FallbackTime time.Time
+}
+
+// HistoricalContext uses the same path rules as live discovery.
+func HistoricalContext(rel, path string, modified time.Time) (LineContext, bool) {
+	c := LineContext{LogPath: path, FallbackTime: modified}
+	switch {
+	case isMainTranscriptRel(rel):
+		c.SessionID = sessionIDFromTranscriptPath(path)
+	case isSubagentTranscriptRel(rel):
+		c.SessionID, c.SubagentID = parseSubagentRelIDs(rel)
+	}
+	return c, c.SessionID != ""
 }
 
 type rawSessionIndex struct {
@@ -46,6 +60,7 @@ type rawTranscriptRow struct {
 	SessionID       string          `json:"sessionId"`
 	AgentID         string          `json:"agentId"`
 	IsSidechain     bool            `json:"isSidechain"`
+	IsAPIError      bool            `json:"isApiErrorMessage"`
 	IsCompactSum    bool            `json:"isCompactSummary"`
 	CWD             string          `json:"cwd"`
 	Timestamp       json.RawMessage `json:"timestamp"`
@@ -61,6 +76,9 @@ type rawTranscriptRow struct {
 	ToolUseResult   json.RawMessage `json:"toolUseResult"`
 	Summary         string          `json:"summary"`
 	Error           json.RawMessage `json:"error"`
+	Status          json.RawMessage `json:"status"`
+	StatusCode      json.RawMessage `json:"statusCode"`
+	StatusSnake     json.RawMessage `json:"status_code"`
 	RateLimits      json.RawMessage `json:"rateLimits"`
 	RateLimitsSnake json.RawMessage `json:"rate_limits"`
 	RetryAttempt    int             `json:"retryAttempt"`
@@ -68,15 +86,15 @@ type rawTranscriptRow struct {
 	RetryInMs       int64           `json:"retryInMs"`
 	DurationMs      int64           `json:"durationMs"`
 	TTFTMs          int64           `json:"ttftMs"`
-	TotalCostUSD    float64         `json:"totalCostUSD"`
+	TotalCostUSD    *float64        `json:"totalCostUSD"`
 	HasUnknownModel bool            `json:"hasUnknownModelCost"`
 	ModelUsage      map[string]struct {
-		InputTokens              int64   `json:"inputTokens"`
-		OutputTokens             int64   `json:"outputTokens"`
-		CacheReadInputTokens     int64   `json:"cacheReadInputTokens"`
-		CacheCreationInputTokens int64   `json:"cacheCreationInputTokens"`
-		ContextWindow            int     `json:"contextWindow"`
-		CostUSD                  float64 `json:"costUSD"`
+		InputTokens              *int64   `json:"inputTokens"`
+		OutputTokens             *int64   `json:"outputTokens"`
+		CacheReadInputTokens     *int64   `json:"cacheReadInputTokens"`
+		CacheCreationInputTokens *int64   `json:"cacheCreationInputTokens"`
+		ContextWindow            int      `json:"contextWindow"`
+		CostUSD                  *float64 `json:"costUSD"`
 	} `json:"modelUsage"`
 	CompactMetadata *struct {
 		PreTokens  int64 `json:"preTokens"`
@@ -147,11 +165,12 @@ func ParseSessionIndex(data []byte, path string) (*domain.SessionEvent, error) {
 	}
 
 	return &domain.SessionEvent{
-		ID:        fmt.Sprintf("meta-%s-%d", raw.SessionID, updatedAt.UnixNano()),
-		Source:    "claude",
-		SessionID: raw.SessionID,
-		Type:      domain.EventSessionMeta,
-		Timestamp: updatedAt,
+		AdapterKind: "claude",
+		ID:          fmt.Sprintf("meta-%s-%d", raw.SessionID, updatedAt.UnixNano()),
+		Source:      "claude",
+		SessionID:   raw.SessionID,
+		Type:        domain.EventSessionMeta,
+		Timestamp:   updatedAt,
 		Meta: &domain.SessionMetaPayload{
 			Name:         name,
 			ExplicitName: explicitName,
@@ -201,12 +220,13 @@ func ParseSubagentMeta(data []byte, sessionID, subagentID string, modTime time.T
 	}
 
 	return &domain.SessionEvent{
-		ID:         fmt.Sprintf("submeta-%s-%s-%d", sessionID, subagentID, modTime.UnixNano()),
-		Source:     "claude",
-		SessionID:  sessionID,
-		SubagentID: subagentID,
-		Type:       evType,
-		Timestamp:  modTime,
+		AdapterKind: "claude",
+		ID:          fmt.Sprintf("submeta-%s-%s-%d", sessionID, subagentID, modTime.UnixNano()),
+		Source:      "claude",
+		SessionID:   sessionID,
+		SubagentID:  subagentID,
+		Type:        evType,
+		Timestamp:   modTime,
 		Subagent: &domain.SubagentPayload{
 			ID:            subagentID,
 			ToolUseID:     raw.ToolUseID,
@@ -342,7 +362,7 @@ func ParseTranscriptLineWithCorrelator(line []byte, ctx LineContext, corr *Reque
 	case "user":
 		events = append(events, parseUserRow(row, rowID, sessionID, subagentID, ts)...)
 	case "cost-state":
-		events = append(events, parseCostStateRow(row, rowID, sessionID, ts)...)
+		events = append(events, parseCostStateRow(row, rowID, sessionID, subagentID, ts)...)
 	case "system":
 		events = append(events, parseSystemRow(row, rowID, sessionID, subagentID, ts, corr)...)
 	case "custom-title", "agent-name":
@@ -399,6 +419,9 @@ func ParseTranscriptLineWithCorrelator(line []byte, ctx LineContext, corr *Reque
 		// 未知事件 type（如 queue-operation、attachment 等）静默忽略
 	}
 
+	for i := range events {
+		events[i].SetAdapterIdentity("claude", "")
+	}
 	return events
 }
 
@@ -416,17 +439,29 @@ func parseAssistantRow(row rawTranscriptRow, rowID, sessionID, subagentID string
 	if model == "" {
 		model = reqModel
 	}
-	// 当 requestedModel 携带 [1m] 等上下文窗口标签而 message.model 未携带时，提取真实原生窗口并保留完整模型标识
+	// 请求的窗口标签只补充窗口大小，不替代实际回复的计费模型。
 	nativeWindow := domain.ParseModelWindowTag(model)
-	if reqWin := domain.ParseModelWindowTag(reqModel); reqWin > 0 {
-		if nativeWindow == 0 {
-			nativeWindow = reqWin
-			model = reqModel
-		}
+	if nativeWindow == 0 {
+		nativeWindow = domain.ParseModelWindowTag(reqModel)
 	}
+	model = domain.BillingModel(model)
 
 	var events []domain.SessionEvent
 	blocks := parseContentBlocks(msg.Content)
+	if row.IsAPIError {
+		row.Subtype = "api_error"
+		row.RequestRef = firstNonEmpty(row.RequestRef, row.RequestID, msg.ID)
+		row.RequestedModel = model
+		if len(row.Error) == 0 || bytes.Equal(row.Error, []byte("null")) {
+			for _, block := range blocks {
+				if block.Type == "text" {
+					row.Error, _ = json.Marshal(domain.ErrorSummary(block.Text))
+					break
+				}
+			}
+		}
+		return parseSystemRow(row, rowID, sessionID, subagentID, ts, corr)
+	}
 
 	// 仅在包含有效 Token 用量时产出 EventTokenUsage
 	hasUsage := msg.Usage != nil && (msg.Usage.InputTokens > 0 || msg.Usage.CacheCreationInputTokens > 0 || msg.Usage.CacheReadInputTokens > 0 || msg.Usage.OutputTokens > 0)
@@ -663,15 +698,36 @@ func parseUserRow(row rawTranscriptRow, rowID, sessionID, subagentID string, ts 
 	return events
 }
 
-func parseCostStateRow(row rawTranscriptRow, rowID, sessionID string, ts time.Time) []domain.SessionEvent {
+func parseCostStateRow(row rawTranscriptRow, rowID, sessionID, subagentID string, ts time.Time) []domain.SessionEvent {
+	var amount float64
+	if row.TotalCostUSD != nil {
+		amount = *row.TotalCostUSD
+	}
 	var inTok, outTok, ccTok, crTok int64
 	var detectedModel string
 	var detectedWindow int
-	for mName, mu := range row.ModelUsage {
-		inTok += mu.InputTokens
-		outTok += mu.OutputTokens
-		ccTok += mu.CacheCreationInputTokens
-		crTok += mu.CacheReadInputTokens
+	tokens := func(n *int64) int64 {
+		if n == nil {
+			return 0
+		}
+		return max(0, *n)
+	}
+	models := make([]domain.ModelUsage, 0, len(row.ModelUsage))
+	for _, mName := range slices.Sorted(maps.Keys(row.ModelUsage)) {
+		mu := row.ModelUsage[mName]
+		// 仅声明窗口的模型没有用量证据，显式零仍是有效观测。
+		if mu.InputTokens != nil || mu.OutputTokens != nil || mu.CacheCreationInputTokens != nil || mu.CacheReadInputTokens != nil {
+			item := domain.ModelUsage{Model: domain.BillingModel(mName), InputTokens: tokens(mu.InputTokens),
+				OutputTokens: tokens(mu.OutputTokens), CacheCreationTokens: tokens(mu.CacheCreationInputTokens), CacheReadTokens: tokens(mu.CacheReadInputTokens)}
+			if mu.CostUSD != nil && *mu.CostUSD >= 0 {
+				item.CostUSD, item.HasCost = *mu.CostUSD, true
+			}
+			models = append(models, item)
+			inTok, _ = domain.AddTokens(inTok, item.InputTokens)
+			outTok, _ = domain.AddTokens(outTok, item.OutputTokens)
+			ccTok, _ = domain.AddTokens(ccTok, item.CacheCreationTokens)
+			crTok, _ = domain.AddTokens(crTok, item.CacheReadTokens)
+		}
 		if detectedModel == "" && strings.TrimSpace(mName) != "" {
 			detectedModel = strings.TrimSpace(mName)
 		}
@@ -685,15 +741,18 @@ func parseCostStateRow(row rawTranscriptRow, rowID, sessionID string, ts time.Ti
 	}
 	return []domain.SessionEvent{
 		{
-			ID:        rowID + "-cost",
-			Source:    "claude",
-			SessionID: sessionID,
-			Type:      domain.EventCostState,
-			Timestamp: ts,
+			ID:         rowID + "-cost",
+			Source:     "claude",
+			SessionID:  sessionID,
+			SubagentID: subagentID,
+			Type:       domain.EventCostState,
+			Timestamp:  ts,
 			CostState: &domain.CostStatePayload{
+				Models:              models,
 				Model:               detectedModel,
 				ContextWindow:       detectedWindow,
-				TotalCostUSD:        row.TotalCostUSD,
+				HasAmount:           row.TotalCostUSD != nil,
+				TotalCostUSD:        amount,
 				HasUnknownModelCost: row.HasUnknownModel,
 				InputTokens:         inTok,
 				OutputTokens:        outTok,
@@ -711,6 +770,8 @@ func parseSystemRow(row rawTranscriptRow, rowID, sessionID, subagentID string, t
 		if msg == "" {
 			msg = "API 请求异常"
 		}
+		code := errorHTTPCode(row)
+		msg = domain.ErrorSummary(msg)
 		isFatal := row.MaxRetries > 0 && row.RetryAttempt >= row.MaxRetries
 		events := []domain.SessionEvent{
 			{
@@ -721,6 +782,7 @@ func parseSystemRow(row rawTranscriptRow, rowID, sessionID, subagentID string, t
 				Type:       domain.EventError,
 				Timestamp:  ts,
 				Error: &domain.ErrorPayload{
+					HTTPCode:     code,
 					Message:      msg,
 					Detail:       detail,
 					RetryAttempt: row.RetryAttempt,
@@ -733,15 +795,13 @@ func parseSystemRow(row rawTranscriptRow, rowID, sessionID, subagentID string, t
 
 		// 解析 Claude 原生限流字段（api_error.rateLimits 或 error.rateLimits）
 		rateLimitRaw := row.RateLimits
-		if len(bytes.TrimSpace(rateLimitRaw)) == 0 {
+		if !hasRateLimits(rateLimitRaw) {
 			rateLimitRaw = row.RateLimitsSnake
 		}
-		if len(bytes.TrimSpace(rateLimitRaw)) == 0 {
+		if !hasRateLimits(rateLimitRaw) {
 			rateLimitRaw = extractNestedRateLimits(row.Error)
 		}
-		isRateLimited := strings.Contains(strings.ToLower(msg), "429") ||
-			strings.Contains(strings.ToLower(msg), "rate") ||
-			len(bytes.TrimSpace(rateLimitRaw)) > 0
+		isRateLimited := domain.IsRateLimit(code, msg) || hasRateLimits(rateLimitRaw)
 		if qEvents := parseClaudeRateLimits(rateLimitRaw, rowID, sessionID, ts); len(qEvents) > 0 {
 			events = append(events, qEvents...)
 		}
@@ -765,6 +825,7 @@ func parseSystemRow(row rawTranscriptRow, rowID, sessionID, subagentID string, t
 					Model:           firstNonEmpty(row.RequestedModel, row.Model),
 					CompletedAt:     ts,
 					TotalDurationMs: row.DurationMs,
+					HTTPCode:        code,
 					Status:          reqStatus,
 					ErrorSummary:    msg,
 					IsSubagent:      subagentID != "",
@@ -816,7 +877,10 @@ func parseFlexibleTime(raw json.RawMessage, fallback time.Time) time.Time {
 		return fallback
 	}
 	var num int64
-	if err := json.Unmarshal(trimmed, &num); err == nil && num > 0 {
+	if err := json.Unmarshal(trimmed, &num); err == nil {
+		if num <= 0 {
+			return time.UnixMilli(0)
+		}
 		// 兼容毫秒与秒级时间戳
 		if num > 1_000_000_000_000 {
 			return time.UnixMilli(num)
@@ -878,18 +942,48 @@ func extractBlockContentText(raw json.RawMessage) string {
 	return compactJSONText(trimmed)
 }
 
+func hasRateLimits(raw json.RawMessage) bool {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) == nil {
+		return len(obj) > 0
+	}
+	var list []json.RawMessage
+	return json.Unmarshal(raw, &list) == nil && len(list) > 0
+}
+
+func errorHTTPCode(row rawTranscriptRow) int {
+	var nested struct {
+		Status, StatusCode json.RawMessage
+		Snake              json.RawMessage `json:"status_code"`
+	}
+	if len(row.Error) > 0 && row.Error[0] == '{' {
+		if json.Unmarshal(row.Error, &nested) != nil {
+			return 0
+		}
+	}
+	for _, v := range []json.RawMessage{row.StatusCode, row.StatusSnake, row.Status, nested.StatusCode, nested.Snake, nested.Status} {
+		var code int
+		if json.Unmarshal(bytes.Trim(v, `"`), &code) == nil && code >= 400 && code < 600 {
+			return code
+		}
+	}
+	return 0
+}
+
 func extractErrorMessage(raw json.RawMessage) (string, string) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "", ""
 	}
 	if s, ok := tryJSONString(trimmed); ok {
-		return truncateSummary(s, 180), s
+		return domain.ErrorSummary(s), s
 	}
 	var obj struct {
-		Message   string `json:"message"`
-		Formatted string `json:"formatted"`
-		Error     string `json:"error"`
+		Message   string          `json:"message"`
+		Formatted string          `json:"formatted"`
+		Error     json.RawMessage `json:"error"`
+		Type      string          `json:"type"`
+		Code      json.RawMessage `json:"code"`
 	}
 	if err := json.Unmarshal(trimmed, &obj); err == nil {
 		msg := strings.TrimSpace(obj.Message)
@@ -897,12 +991,20 @@ func extractErrorMessage(raw json.RawMessage) (string, string) {
 			msg = strings.TrimSpace(obj.Formatted)
 		}
 		if msg == "" {
-			msg = strings.TrimSpace(obj.Error)
+			msg, _ = tryJSONString(obj.Error)
 		}
-		return truncateSummary(msg, 180), compactJSONText(trimmed)
+		code, _ := tryJSONString(obj.Code)
+		if msg == "" {
+			msg = firstNonEmpty(code, obj.Type)
+		}
+		for _, tag := range []string{code, obj.Type} {
+			if domain.IsRateLimit(0, tag) && !domain.IsRateLimit(0, msg) || tag == "context_length_exceeded" && tag != msg {
+				msg = tag + " " + msg
+			}
+		}
+		return domain.ErrorSummary(msg), compactJSONText(trimmed)
 	}
-	text := compactJSONText(trimmed)
-	return truncateSummary(text, 180), text
+	return "", compactJSONText(trimmed)
 }
 
 func summarizeToolInput(toolName string, rawInput json.RawMessage) string {
@@ -1155,7 +1257,7 @@ func extractNestedRateLimits(rawErr json.RawMessage) json.RawMessage {
 	if err := json.Unmarshal(trimmed, &obj); err != nil {
 		return nil
 	}
-	if len(bytes.TrimSpace(obj.RateLimits)) > 0 {
+	if hasRateLimits(obj.RateLimits) {
 		return obj.RateLimits
 	}
 	return obj.RateLimitsSnake

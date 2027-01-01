@@ -11,16 +11,66 @@ import (
 	"time"
 
 	"github.com/ZhaoJun233/sidexis/internal/domain"
+	"github.com/ZhaoJun233/sidexis/internal/win32"
 )
+
+func TestNoticeSessionRoundTrip(t *testing.T) {
+	private := false
+	var payload string
+	n := New(Options{IsPrivate: func() bool { return private }, SendToast: func(_ context.Context, data string) error { payload = data; return nil }})
+	for _, id := range []string{"group/child", "tag%20value", "项目 & <组>"} {
+		private = false
+		n.Deliver(t.Context(), domain.AlertEvent{SessionID: id})
+		var toast struct {
+			Launch string `xml:"launch,attr"`
+		}
+		if err := xml.Unmarshal([]byte(payload), &toast); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := win32.ExtractProtocolSessionIDFromArgs([]string{"--mock", toast.Launch}); !ok || got != id {
+			t.Fatal(id, got)
+		}
+		private, payload = true, ""
+		n.Deliver(t.Context(), domain.AlertEvent{SessionID: id})
+		if payload != "" {
+			t.Fatal("隐私模式不应发送会话标识")
+		}
+	}
+}
 
 func TestPrivateNoticeBothPaths(t *testing.T) {
 	var primary, fallback string
 	n := New(Options{IsPrivate: func() bool { return true }, SendToast: func(_ context.Context, payload string) error { primary = payload; return errors.New("测试") }, Fallback: func(title, body string) error { fallback = title + body; return nil }})
 	n.Deliver(context.Background(), domain.AlertEvent{Title: `C:\Users\Demo\notes`, Body: `Bearer abcdefgh12345678`})
-	for _, s := range []string{primary, fallback} {
-		if strings.Contains(s, "Demo") || strings.Contains(s, "abcdefgh") || !strings.Contains(s, "REDACTED") {
-			t.Fatal("未脱敏")
-		}
+	if primary != "" || fallback != "" {
+		t.Fatal("隐私模式不得投递")
+	}
+}
+
+func TestFallbackRechecksPrivacyAndGeneration(t *testing.T) {
+	for _, mode := range []string{"privacy", "dnd", "generation"} {
+		t.Run(mode, func(t *testing.T) {
+			private, dnd := false, false
+			alerts := make(chan domain.AlertEvent, 2)
+			alerts <- domain.AlertEvent{}
+			alerts <- domain.AlertEvent{}
+			var n *Notifier
+			n = New(Options{IsPrivate: func() bool { return private }, IsDND: func() bool { return dnd }, SendToast: func(context.Context, string) error {
+				switch mode {
+				case "privacy":
+					private = true
+				case "dnd":
+					dnd = true
+				default:
+					n.DiscardPending(alerts)
+				}
+				return errors.New("模拟失败")
+			}, Fallback: func(string, string) error { t.Fatal("切换后仍降级"); return nil }})
+			n.Deliver(t.Context(), domain.AlertEvent{Body: "private@example.org"})
+			if mode == "generation" && len(alerts) != 0 {
+				t.Fatal("积压未清空")
+			}
+		})
 	}
 }
 

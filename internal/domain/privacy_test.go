@@ -6,6 +6,17 @@ import (
 	"testing"
 )
 
+func TestPrivacyFreeTextWhitelist(t *testing.T) {
+	const leak = `private@example.org D:\work\project short-secret 提示词`
+	req := RequestMetricView{ID: leak, Source: leak, Model: leak, SessionName: leak, ErrorSummary: leak, SubagentName: leak, Status: leak}
+	snap := AppSnapshot{ActiveSession: &SessionView{ID: "s1", Name: leak, ProjectPath: leak, LogPath: leak, Logs: []LogEntry{{ID: leak, Title: leak, Summary: leak, Detail: leak, RawPayload: leak, ToolName: leak, ToolUseID: leak, Kind: leak}}, Requests: []RequestMetricView{req}, ArchivedSubagents: []SubagentView{{Name: leak, Model: leak, ActionSummary: leak}}}, Quotas: []QuotaItemView{{Name: leak, Models: leak, Provider: leak, Account: leak, ErrorMessage: leak, Source: leak}}, Config: ConfigSummary{QuotaRules: []QuotaRuleSummary{{Name: leak, Endpoint: leak, AuthHeader: leak, SecretEnv: leak, UsedPath: leak, RemainingPath: leak, ResetAtPath: leak, LimitPath: leak}}}}
+	out := RedactSnapshot(snap)
+	wire, err := json.Marshal([]any{out, RedactQueryResult(QueryResult{Items: []RequestMetricView{req}})})
+	if err != nil || strings.Contains(string(wire), "private@example.org") || out.ActiveSession.ID != "s1" || snap.ActiveSession.Logs[0].Detail != leak {
+		t.Fatal(string(wire), err)
+	}
+}
+
 func TestDynamicFieldsRedacted(t *testing.T) {
 	text := "/Users/Demo/agent"
 	metric := RequestMetricView{Model: text, Source: text}

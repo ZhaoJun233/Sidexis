@@ -564,19 +564,18 @@ func TestHubSubagentCostIncludedContextIsolatedAndQuotaAlerts(t *testing.T) {
 	}
 
 	// 额度跨越 80% 触发一次 warn，跨越 95% 升级触发一次 critical，重复推送不再重复告警
-	h.SetExternalQuotas(ctx, []domain.QuotaItemView{
-		{ID: "q1", Name: "全局日预算", Scope: "global", ProviderKind: "local_budget", Ratio: 0.85, WarnThreshold: 0.80, RedThreshold: 0.95, Status: "warn"},
-	})
-	h.SetExternalQuotas(ctx, []domain.QuotaItemView{
-		{ID: "q1", Name: "全局日预算", Scope: "global", ProviderKind: "local_budget", Ratio: 0.88, WarnThreshold: 0.80, RedThreshold: 0.95, Status: "warn"},
-	})
+	budget := domain.QuotaItemView{ID: "q1", Name: "全局日预算", Scope: "global", ProviderKind: "local_budget",
+		Limit: 100, UpdatedAtMs: clk.Now().UnixMilli(), WarnThreshold: 0.80, RedThreshold: 0.95, Status: "warn"}
+	for _, used := range []float64{85, 88} {
+		budget.Used, budget.Remaining, budget.Ratio = used, 100-used, used/100
+		h.SetExternalQuotas(ctx, []domain.QuotaItemView{budget})
+	}
 	if len(alertsCh) != 1 || (<-alertsCh).Kind != domain.AlertQuotaWarn {
 		t.Fatalf("80%% 预警应仅触发 1 次")
 	}
 
-	h.SetExternalQuotas(ctx, []domain.QuotaItemView{
-		{ID: "q1", Name: "全局日预算", Scope: "global", ProviderKind: "local_budget", Ratio: 0.97, WarnThreshold: 0.80, RedThreshold: 0.95, Status: "critical"},
-	})
+	budget.Used, budget.Remaining, budget.Ratio, budget.Status = 97, 3, .97, "critical"
+	h.SetExternalQuotas(ctx, []domain.QuotaItemView{budget})
 	if len(alertsCh) != 1 || (<-alertsCh).Kind != domain.AlertQuotaCritical {
 		t.Fatalf("95%% 红线应升级触发 1 次 critical 告警")
 	}

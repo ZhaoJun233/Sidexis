@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,8 +46,8 @@ const (
 	CurrencyCNY = "CNY"
 	// DefaultExchangeRate 默认 USD -> CNY 换算汇率
 	DefaultExchangeRate = 7.2
-	// DefaultQuotaPollIntervalSec 默认外部只读额度接口轮询间隔（5 分钟）
-	DefaultQuotaPollIntervalSec = 300
+	// DefaultQuotaPollIntervalSec 默认外部只读额度接口轮询间隔（15 分钟）
+	DefaultQuotaPollIntervalSec = 900
 
 	// QuotaKindNewAPI 表示 New-API / One-API 兼容只读额度查询模板
 	QuotaKindNewAPI = "new_api"
@@ -108,6 +111,7 @@ type HiddenSessionRecord struct {
 
 // QuotaRuleRecord 是持久化到 config.json 的额度/预算规则，凭据仅保存 DPAPI 密文或环境变量引用
 type QuotaRuleRecord struct {
+	RepairReason    string  `json:"-"`
 	ID              string  `json:"id"`
 	Name            string  `json:"name"`
 	Enabled         bool    `json:"enabled"`
@@ -154,8 +158,10 @@ type QuotaRulePatch struct {
 
 // Config 保存 Sidexis 用户偏好，以单文件 JSON 持久化到 %APPDATA%\Sidexis\config.json
 type Config struct {
+	SourceRevision       uint64                         `json:"-"`
 	Subscriptions        []SubscriptionRecord           `json:"subscriptions,omitempty"`
 	QuotaRevision        uint64                         `json:"-"`
+	BuiltinHistorySeen   bool                           `json:"builtinHistorySeen,omitempty"`
 	ClaudeDir            string                         `json:"claudeDir"`
 	Agents               []domain.AgentSourceConfig     `json:"agents"`
 	SessionAliases       map[string]string              `json:"sessionAliases,omitempty"`
@@ -167,6 +173,7 @@ type Config struct {
 	Currency             string                         `json:"currency"`
 	ExchangeRate         float64                        `json:"exchangeRate"`
 	QuotaRules           []QuotaRuleRecord              `json:"quotaRules"`
+	QuotaAutoPollEnabled bool                           `json:"quotaAutoPollEnabled"`
 	QuotaPollIntervalSec int                            `json:"quotaPollIntervalSec"`
 	WebDAVSync           WebDAVSyncConfig               `json:"webdavSync,omitempty"`
 	BackdropMode         string                         `json:"backdropMode"`
@@ -180,6 +187,7 @@ type Config struct {
 	VerticalOffset       int                            `json:"verticalOffset"`
 	Placement            *Placement                     `json:"placement,omitempty"`
 	Hotkey               string                         `json:"hotkey"`
+	AutoStartState       domain.AutoStartState          `json:"-"`
 	AutoStart            bool                           `json:"autoStart"`
 	MockMode             bool                           `json:"mockMode"`
 }
@@ -211,6 +219,7 @@ type Patch struct {
 	Currency             *string                     `json:"currency,omitempty"`
 	ExchangeRate         *float64                    `json:"exchangeRate,omitempty"`
 	QuotaRules           *[]QuotaRulePatch           `json:"quotaRules,omitempty"`
+	QuotaAutoPollEnabled *bool                       `json:"quotaAutoPollEnabled,omitempty"`
 	QuotaPollIntervalSec *int                        `json:"quotaPollIntervalSec,omitempty"`
 	WebDAVSync           *WebDAVSyncPatch            `json:"webdavSync,omitempty"`
 	BackdropMode         *string                     `json:"backdropMode,omitempty"`
@@ -300,12 +309,100 @@ func Load(path string) (cfg Config, recovered bool, err error) {
 	}
 
 	cfg.Normalize()
+	for i := range cfg.QuotaRules {
+		r := &cfg.QuotaRules[i]
+		if err := ValidateQuotaRule(*r); err != nil {
+			r.Enabled = false
+			r.RepairReason = "查询地址不安全或格式无效"
+			if err == ErrQuotaAuth {
+				r.RepairReason = "凭据被拒绝"
+			}
+		}
+	}
 	return cfg, false, nil
+}
+
+var (
+	ErrQuotaEndpoint    = errors.New("查询地址不安全或格式无效")
+	ErrQuotaAuth        = errors.New("凭据被拒绝")
+	quotaEnvName        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	quotaCredentialPath = regexp.MustCompile(`(?i)(sk-(proj-|ant-)|AIza|ghp_|github_pat_|(?:^|[/;])(?:api[_-]?)?(?:key|token|secret|auth|pass(?:word)?|sig(?:nature)?)(?:[=:]|/[^/]+))`)
+)
+
+func QuotaEnvName(spec string) (string, error) {
+	if strings.HasPrefix(spec, "${") && strings.HasSuffix(spec, "}") {
+		spec = spec[2 : len(spec)-1]
+	}
+	if !quotaEnvName.MatchString(spec) {
+		return "", ErrQuotaAuth
+	}
+	switch strings.ToUpper(spec) {
+	case "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CODEX_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AZURE_OPENAI_API_KEY", "GITLAB_TOKEN":
+		return "", ErrQuotaAuth
+	}
+	return spec, nil
+}
+
+func IsQuotaLoopback(host string) bool {
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+func ValidateQuotaEndpoint(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") {
+		return ErrQuotaEndpoint
+	}
+	if strings.ContainsAny(u.Path, "?#\\%\r\n") || quotaCredentialPath.MatchString(u.Path) || domain.RedactText(u.Path) != u.Path || domain.RedactText(u.Hostname()) != u.Hostname() {
+		return ErrQuotaEndpoint
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && IsQuotaLoopback(u.Hostname())) {
+		return ErrQuotaEndpoint
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return ErrQuotaEndpoint
+		}
+	}
+	return nil
+}
+
+// ValidateQuotaRule 供保存、旧配置迁移和实际发送共用。
+func ValidateQuotaRule(r QuotaRuleRecord) error {
+	if r.SecretEnv != "" {
+		if _, err := QuotaEnvName(r.SecretEnv); err != nil || r.EncryptedSecret != "" {
+			return ErrQuotaAuth
+		}
+	}
+	if r.Kind == QuotaKindLocalBudget {
+		return nil
+	}
+	if r.Kind == QuotaKindOpenRouter && r.Endpoint == "" {
+		return nil
+	}
+	if err := ValidateQuotaEndpoint(r.Endpoint); err != nil {
+		return err
+	}
+	if r.Kind == QuotaKindOpenRouter {
+		u, _ := url.Parse(r.Endpoint)
+		if !IsQuotaLoopback(u.Hostname()) && !strings.EqualFold(u.Host, "openrouter.ai") {
+			return ErrQuotaEndpoint
+		}
+	}
+	return nil
 }
 
 // Save 采用同目录临时文件 + Flush + 原子重命名的方式落盘配置文件
 func Save(path string, cfg Config) error {
 	cfg.Normalize()
+	for _, r := range cfg.QuotaRules {
+		// 仅加载迁移产生此标记，新建或重新编辑的规则必须重新校验。
+		if !r.Enabled && r.RepairReason != "" {
+			continue
+		}
+		if err := ValidateQuotaRule(r); err != nil {
+			return err
+		}
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("创建配置目录失败: %w", err)
@@ -474,6 +571,9 @@ func (c Config) ApplyPatch(p Patch) Config {
 		}
 		next.QuotaRules = updated
 	}
+	if p.QuotaAutoPollEnabled != nil {
+		next.QuotaAutoPollEnabled = *p.QuotaAutoPollEnabled
+	}
 	if p.QuotaPollIntervalSec != nil {
 		next.QuotaPollIntervalSec = *p.QuotaPollIntervalSec
 	}
@@ -599,7 +699,7 @@ func containsRedactedPathPlaceholder(p string) bool {
 		return false
 	}
 	upper := strings.ToUpper(p)
-	return strings.Contains(upper, "[REDACTED]") || strings.Contains(upper, "<USER_HOME>") || strings.Contains(upper, "<USER>")
+	return strings.HasPrefix(p, "规则 · ") || strings.HasPrefix(p, "数据源 · ") || strings.Contains(upper, "[REDACTED]") || strings.Contains(upper, "<USER_HOME>") || strings.Contains(upper, "<USER>")
 }
 
 // Normalize 校验并修正所有配置边界字段，确保内部包消费合法配置
@@ -750,6 +850,7 @@ func (c *Config) Normalize() {
 	if c.QuotaPollIntervalSec < 30 {
 		c.QuotaPollIntervalSec = DefaultQuotaPollIntervalSec
 	}
+	c.QuotaPollIntervalSec = min(c.QuotaPollIntervalSec, 86400)
 
 	// 归一化额度/预算规则列表
 	if c.QuotaRules == nil {
@@ -832,7 +933,8 @@ func (c *Config) Normalize() {
 				Kind:            kind,
 				Endpoint:        endpoint,
 				AuthHeader:      authHeader,
-				SecretEnv:       strings.TrimSpace(r.SecretEnv),
+				RepairReason:    r.RepairReason,
+				SecretEnv:       r.SecretEnv,
 				EncryptedSecret: strings.TrimSpace(r.EncryptedSecret),
 				UsedPath:        strings.TrimSpace(r.UsedPath),
 				LimitPath:       strings.TrimSpace(r.LimitPath),
@@ -972,6 +1074,7 @@ func (c Config) ToSummary() domain.ConfigSummary {
 			Endpoint:      r.Endpoint,
 			AuthHeader:    r.AuthHeader,
 			SecretEnv:     r.SecretEnv,
+			RepairReason:  r.RepairReason,
 			HasSecret:     r.EncryptedSecret != "",
 			UsedPath:      r.UsedPath,
 			LimitPath:     r.LimitPath,
@@ -1002,6 +1105,7 @@ func (c Config) ToSummary() domain.ConfigSummary {
 		Currency:             c.Currency,
 		ExchangeRate:         c.ExchangeRate,
 		QuotaRules:           quotaSummaries,
+		QuotaAutoPollEnabled: c.QuotaAutoPollEnabled,
 		QuotaPollIntervalSec: c.QuotaPollIntervalSec,
 		WebDAVSync: domain.WebDAVSyncSummary{
 			Endpoint:       c.WebDAVSync.Endpoint,
@@ -1012,17 +1116,18 @@ func (c Config) ToSummary() domain.ConfigSummary {
 			LastSyncAtMs:   c.WebDAVSync.LastSyncAtMs,
 			LastSyncAction: c.WebDAVSync.LastSyncAction,
 		},
-		BackdropMode:         c.BackdropMode,
-		Theme:                c.Theme,
-		AlwaysOnTop:          c.AlwaysOnTop,
-		DND:                  c.DND,
-		PrivacyMode:          c.PrivacyMode,
-		HideCost:             c.HideCost,
-		Collapsed:            c.Collapsed,
-		DockEdge:             c.DockEdge,
-		Hotkey:               c.Hotkey,
-		AutoStart:            c.AutoStart,
-		MockMode:             c.MockMode,
+		BackdropMode:   c.BackdropMode,
+		Theme:          c.Theme,
+		AlwaysOnTop:    c.AlwaysOnTop,
+		DND:            c.DND,
+		PrivacyMode:    c.PrivacyMode,
+		HideCost:       c.HideCost,
+		Collapsed:      c.Collapsed,
+		DockEdge:       c.DockEdge,
+		Hotkey:         c.Hotkey,
+		AutoStartState: c.AutoStartState,
+		AutoStart:      c.AutoStart,
+		MockMode:       c.MockMode,
 	}
 }
 

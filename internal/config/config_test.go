@@ -10,6 +10,78 @@ import (
 	"github.com/ZhaoJun233/sidexis/internal/domain"
 )
 
+func TestQuotaConfigPolicy(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.QuotaAutoPollEnabled || cfg.QuotaPollIntervalSec != 900 {
+		t.Fatal("新装轮询默认值")
+	}
+	on := true
+	for input, want := range map[int]int{29: 900, 30: 30, 120: 120, 300: 300, 86400: 86400, int(^uint(0) >> 1): 86400} {
+		next := cfg.ApplyPatch(Patch{QuotaPollIntervalSec: &input, QuotaAutoPollEnabled: &on})
+		if next.QuotaPollIntervalSec != want || !next.ToSummary().QuotaAutoPollEnabled {
+			t.Fatal(input, next.ToSummary())
+		}
+	}
+	for _, endpoint := range []string{"https://example.invalid/usage", "http://127.0.0.1:80", "http://[::1]", "http://LOCALHOST:9090"} {
+		if err := ValidateQuotaEndpoint(endpoint); err != nil {
+			t.Fatal(endpoint, err)
+		}
+	}
+	for _, endpoint := range []string{"http://127.0.0.2", "http://localhost.invalid", "https://user:pass@a.invalid", "https://a.invalid#", "https://a.invalid?", "https://a.invalid?lang=en", "https://a.invalid/token/abc", "https://a.invalid/%73ig=abc", "https://a.invalid/%zz", "https://a.invalid:65536"} {
+		if ValidateQuotaEndpoint(endpoint) != ErrQuotaEndpoint {
+			t.Fatal(endpoint)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, env := range []string{"${OPENAI_API_KEY}", "anthropic_api_key", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CODEX_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "${}", "${ X }", "1TEST", "A-B", " A", "A\n"} {
+		cfg.QuotaRules = []QuotaRuleRecord{{Kind: QuotaKindNewAPI, Endpoint: "https://a.invalid", SecretEnv: env}}
+		if err := Save(path, cfg); err != ErrQuotaAuth {
+			t.Fatal(env, err)
+		}
+	}
+	cfg.QuotaRules = []QuotaRuleRecord{{Kind: QuotaKindNewAPI, Endpoint: "https://a.invalid", SecretEnv: "${MY_SECRET}", EncryptedSecret: "cipher"}}
+	if err := Save(path, cfg); err != ErrQuotaAuth {
+		t.Fatal(err)
+	}
+	cfg.QuotaRules[0].SecretEnv = ""
+	cfg.QuotaRules[0].Endpoint = "http://remote.invalid"
+	if err := Save(path, cfg); err != ErrQuotaEndpoint {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("非法配置已落盘")
+	}
+	legacy := `{"quotaPollIntervalSec":300,"quotaRules":[{"id":"old","kind":"custom_http","enabled":true,"endpoint":"http://remote.invalid"},{"id":"key","kind":"new_api","enabled":true,"endpoint":"https://remote.invalid","secretEnv":"GH_TOKEN"}]}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, recovered, err := Load(path)
+	if err != nil || recovered || got.QuotaAutoPollEnabled || got.QuotaPollIntervalSec != 300 || len(got.QuotaRules) != 2 {
+		t.Fatal(err, got)
+	}
+	for _, r := range got.QuotaRules {
+		if r.Enabled || r.RepairReason == "" || r.Endpoint == "" {
+			t.Fatal(r)
+		}
+	}
+	got.PrivacyMode, got.QuotaAutoPollEnabled, got.Theme = true, true, ThemeLight
+	if err := Save(path, got); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, recovered, err := Load(path)
+	if err != nil || recovered || !reloaded.PrivacyMode || !reloaded.QuotaAutoPollEnabled || reloaded.Theme != ThemeLight || reloaded.QuotaRules[0].Enabled || reloaded.QuotaRules[0].RepairReason == "" {
+		t.Fatal(reloaded, err)
+	}
+	got.QuotaRules[0].Enabled = true
+	if err := Save(path, got); err != ErrQuotaEndpoint {
+		t.Fatal("违规规则不得启用", err)
+	}
+	bad := []QuotaRulePatch{{ID: "old", Kind: QuotaKindCustomHTTP, Endpoint: "http://new.invalid"}}
+	if err := Save(path, got.ApplyPatch(Patch{PrivacyMode: new(bool)}).ApplyPatch(Patch{QuotaRules: &bad})); err != ErrQuotaEndpoint {
+		t.Fatal("替换规则不得继承豁免", err)
+	}
+}
+
 func TestAppearanceAndSourceRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	theme, mode := "LIGHT", "glass"

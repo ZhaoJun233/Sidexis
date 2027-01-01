@@ -1,9 +1,76 @@
 package domain
 
 import (
+	"encoding/json"
 	"math"
+	"os"
+	"strconv"
 	"testing"
 )
+
+func TestSharedTokenBoundaries(t *testing.T) {
+	data, err := os.ReadFile("../../frontend/src/utils/token-boundaries.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases [][]json.RawMessage
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		var a, b, c, d string
+		var rate float64
+		var expected int64
+		var saturated bool
+		for i, dst := range []any{&a, &b, &expected, &saturated, &c, &d, &rate} {
+			if err := json.Unmarshal(tc[i], dst); err != nil {
+				t.Fatal(err)
+			}
+		}
+		parse := func(s string) int64 {
+			v, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+		k := ComputeQueryKPI([]RequestMetricView{{InputTokens: parse(a), CacheReadTokens: parse(b)}, {InputTokens: parse(c), CacheReadTokens: parse(d)}})
+		if k.CacheHitRate != rate || k.TotalTokens != expected || k.TokensSaturated != saturated {
+			t.Fatal(a, b, k)
+		}
+	}
+}
+
+func TestTimingNearestRank(t *testing.T) {
+	for _, tc := range []struct{ n, avg, p95 int64 }{{0, 0, 0}, {1, 1, 1}, {2, 1, 2}, {19, 10, 19}, {20, 10, 19}, {21, 11, 20}} {
+		var rows []RequestMetricView
+		for i := tc.n; i > 0; i-- {
+			rows = append(rows, RequestMetricView{TTFTMs: i, TotalDurationMs: i})
+		}
+		k := ComputeQueryKPI(rows)
+		if k.AvgTTFTMs != tc.avg || k.AvgDurationMs != tc.avg || k.P95TTFTMs != tc.p95 || k.P95DurationMs != tc.p95 || k.MaxDurationMs != tc.n {
+			t.Errorf("n=%d %+v", tc.n, k)
+		}
+	}
+}
+
+func TestKPIClosedStatusCostAndBounds(t *testing.T) {
+	rows := []RequestMetricView{{Status: "ok", HasCost: true, CostUSD: 1, InputTokens: -2, CacheCreationTokens: 3, CacheReadTokens: 7, ErrorCategory: ErrorRateLimit}, {Status: "error", ErrorCategory: ErrorTimeout, TotalDurationMs: -1}, {Status: "rate_limited", ErrorCategory: ErrorRateLimit}, {Status: "private"}, {}}
+	k := ComputeQueryKPI(rows)
+	if k.TotalRequests != 5 || k.ErrorRequests != 2 || k.ErrorRate != 2.0/3 || k.TotalTokens != 10 || k.CacheHitRate != .7 || k.UnknownCostRequests != 4 || !k.PartialCost || k.TotalCostUSD != 1 || k.MaxDurationMs != 0 || k.AvgDurationMs != 0 || k.P95DurationMs != 0 {
+		t.Fatal(k)
+	}
+	if counts := CountRequestErrors(rows); counts != (ErrorCategoryCounts{Timeout: 1, RateLimit: 1}) {
+		t.Fatal(counts)
+	}
+	if k = ComputeQueryKPI(rows[3:]); k.ErrorRate != 0 || k.PartialCost || k.HasCost || k.UnknownCostRequests != 2 {
+		t.Fatal(k)
+	}
+	k = ComputeQueryKPI([]RequestMetricView{{TotalDurationMs: math.MaxInt64, InputTokens: math.MaxInt64}, {TotalDurationMs: math.MaxInt64, CacheReadTokens: math.MaxInt64}})
+	if k.AvgDurationMs != math.MaxInt64 || k.TotalTokens != MaxExactTokens || !k.TokensSaturated || k.CacheHitRate != .5 {
+		t.Fatal(k)
+	}
+}
 
 func TestResolveModelSpecAndCost(t *testing.T) {
 	t.Run("内置模型窗口与单价估算", func(t *testing.T) {

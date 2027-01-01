@@ -1,12 +1,88 @@
 package registry
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ZhaoJun233/sidexis/internal/domain"
+	"github.com/ZhaoJun233/sidexis/internal/ingestion/transcript"
 )
+
+type identityFixture struct{}
+
+func (identityFixture) Name() string { return "mock" }
+func (identityFixture) Start(ctx context.Context, out chan<- domain.SessionEvent) error {
+	select {
+	case out <- domain.SessionEvent{Source: "mock", AdapterKind: "mock", IsMock: true, RequestMetric: &domain.RequestMetricPayload{IsMock: true, Status: "ok", ErrorSummary: "stale"}}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestTranscriptSnapshotCannotGrowAfterBudgetCheck(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "session.jsonl")
+	row := []byte(`{"type":"message","id":"a","message":{"role":"assistant","usage":{"input":12,"output":7}}}` + "\n")
+	if err := os.WriteFile(path, row, 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot bytes.Buffer
+	budget := HistoryBudget{Records: 1}
+	err = readTranscriptSnapshot(t.Context(), file, &budget, &snapshot)
+	file.Close()
+	if err != nil || budget.Records != 0 {
+		t.Fatal(err, budget)
+	}
+	if err := os.WriteFile(path, bytes.Repeat(row, 3), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	adapter := transcript.Adapter{Kind: "pi", Root: root}
+	if err := adapter.VisitSnapshot(t.Context(), path, snapshot.Bytes(), time.Now(), time.Time{}, nil, func(domain.RequestMetricView) error { n++; return nil }); err != nil || n != 1 {
+		t.Fatal(err, n)
+	}
+}
+
+func TestTrustedIdentity(t *testing.T) {
+	for _, d := range All() {
+		if d.Supported && string(domain.SourceKindForAdapter(d.Kind)) != d.Kind {
+			t.Fatal(d.Kind)
+		}
+	}
+	if domain.SourceKindForAdapter("mock") != domain.SourceOther || domain.SourceKindForAdapter("private") != domain.SourceOther {
+		t.Fatal("open kind")
+	}
+	out := make(chan domain.SessionEvent, 1)
+	a := identifiedAdapter{identityFixture{}, "pi", "id", 42}
+	if err := a.Start(context.Background(), out); err != nil {
+		t.Fatal(err)
+	}
+	ev := <-out
+	if ev.SourceInstanceID != 42 || ev.AdapterKind != "pi" || ev.SourceID != "id" || ev.IsMock || ev.RequestMetric.IsMock || ev.RequestMetric.ErrorSummary != "" {
+		t.Fatal(ev)
+	}
+	dir := t.TempDir()
+	sessions := filepath.Join(dir, "sessions")
+	if err := os.Mkdir(sessions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, "rollout-s.jsonl"), []byte(`{"type":"token_usage_record","payload":{"response_id":"r"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := ScanHistory(context.Background(), domain.AgentSourceConfig{Kind: "codex", Name: "mock", ID: "real", LogDir: dir}, time.Time{}, nil)
+	if err != nil || len(rows) != 1 || rows[0].SourceKind != domain.SourceCodex || rows[0].SourceID != "real" || rows[0].IsMock {
+		t.Fatal(rows, err)
+	}
+}
 
 func TestRegistryDescriptorsAndFactories(t *testing.T) {
 	all := All()

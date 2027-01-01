@@ -23,6 +23,8 @@ type SubscriptionRecord struct {
 	Fingerprint string                 `json:"fingerprint,omitempty"`
 	CurrentPlan string                 `json:"-"`
 	Pools       []domain.QuotaItemView `json:"-"`
+	// 每次官方刷新整体替换，原始来源键不进入桥接或磁盘。
+	officialIDs map[string]string
 }
 
 type SubscriptionChange struct {
@@ -57,7 +59,6 @@ func (c *Config) loginRecord(r LoginResult, target string) (SubscriptionRecord, 
 			if target != "" && target != old.ID {
 				break
 			}
-			old.Pools = nil
 			return old, nil
 		}
 	}
@@ -76,6 +77,7 @@ func (c *Config) loginRecord(r LoginResult, target string) (SubscriptionRecord, 
 }
 
 type poolExport struct {
+	StableKey string     `json:"-"`
 	Pool      string     `json:"pool"`
 	Models    []string   `json:"models"`
 	Shared    bool       `json:"shared"`
@@ -117,6 +119,14 @@ func (c *Config) normalizeSubscriptions() {
 	for i := range c.Subscriptions {
 		c.Subscriptions[i].Plan = ""
 		c.Subscriptions[i].Linked = false
+		sub := &c.Subscriptions[i]
+		if len(sub.Pools) == 0 {
+			source := "用户导入"
+			if sub.Fingerprint != "" {
+				source = "官方登录"
+			}
+			sub.setMissingPool(source, "待刷新", 0)
+		}
 	}
 }
 
@@ -138,11 +148,11 @@ func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) er
 			return err
 		}
 		sub.CurrentPlan = r.Plan
-		if err = sub.fillPools(subscriptionExport{Pools: r.Pools, ObservedAt: now}, "官方登录"); err != nil {
+		if err = sub.fillPools(subscriptionExport{Pools: r.Pools, ObservedAt: now}, "官方登录", now); err != nil {
 			return err
 		}
 		if len(sub.Pools) == 0 {
-			sub.Pools = []domain.QuotaItemView{{ID: "subscription:" + sub.ID, ProviderKind: "subscription", Provider: sub.Provider, Account: sub.Account, AccountID: sub.ID, Scope: QuotaScopeGlobal, Source: "官方登录", Name: "额度未提供", Status: "unknown", UpdatedAtMs: now.UnixMilli()}}
+			sub.setMissingPool("官方登录", "额度未提供", now.UnixMilli())
 		}
 		c.putSubscription(sub)
 		return nil
@@ -162,6 +172,7 @@ func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) er
 		if old.Fingerprint != "" || old.SubscriptionAccount != sub.SubscriptionAccount {
 			return errors.New("平台或账号不匹配，请单独导入")
 		}
+		sub.Pools = old.Pools
 		if len(old.Pools) > 0 && old.Pools[0].UpdatedAtMs >= doc.ObservedAt.UnixMilli() {
 			return errors.New("请使用更新的额度快照")
 		}
@@ -175,7 +186,7 @@ func (c *Config) ChangeSubscription(change SubscriptionChange, now time.Time) er
 		rand.Read(id[:])
 		sub.ID = hex.EncodeToString(id[:])
 	}
-	if err := sub.fillPools(doc, "用户导入"); err != nil {
+	if err := sub.fillPools(doc, "用户导入", now); err != nil {
 		return err
 	}
 	c.putSubscription(sub)
@@ -191,15 +202,45 @@ func (c *Config) putSubscription(sub SubscriptionRecord) {
 	}
 }
 
-func (sub *SubscriptionRecord) fillPools(doc subscriptionExport, source string) error {
+func (sub *SubscriptionRecord) setMissingPool(source, name string, stamp int64) {
+	q := domain.QuotaItemView{ID: "subscription:" + sub.ID, ProviderKind: "subscription", Provider: sub.Provider, Account: sub.Account, AccountID: sub.ID, Scope: QuotaScopeGlobal, Source: source, Name: name, Status: "unknown", UpdatedAtMs: stamp, ValueState: domain.QuotaValueMissing}
+	sub.Pools = []domain.QuotaItemView{domain.ApplyQuotaFreshness(q, stamp)}
+}
+
+func (sub *SubscriptionRecord) fillPools(doc subscriptionExport, source string, now time.Time) error {
 	seen := map[string]bool{}
-	for i, p := range doc.Pools {
+	previous := make(map[string]string, len(sub.Pools))
+	for _, q := range sub.Pools {
+		if q.ID != "subscription:"+sub.ID {
+			previous[strings.ToLower(q.Name)] = q.ID
+		}
+	}
+	previousOfficial := sub.officialIDs
+	sub.officialIDs = nil
+	if sub.Fingerprint != "" {
+		sub.officialIDs = make(map[string]string, len(doc.Pools))
+	}
+	sub.Pools = nil
+	for _, p := range doc.Pools {
 		key := strings.ToLower(p.Pool)
 		if !validLabel(p.Pool) || seen[key] || len(p.Models) > 16 || slices.ContainsFunc(p.Models, func(s string) bool { return !validLabel(s) }) {
 			return errors.New("额度池名称重复或模型名称无效")
 		}
 		seen[key] = true
-		q := domain.QuotaItemView{ID: fmt.Sprintf("subscription:%s:%d", sub.ID, i), ProviderKind: "subscription", Provider: sub.Provider, Account: sub.Account, AccountID: sub.ID, Scope: QuotaScopeGlobal, Source: source, Name: p.Pool, Models: strings.Join(p.Models, "、"), Shared: p.Shared || len(p.Models) > 1, Unit: p.Unit, Status: "unknown", UpdatedAtMs: doc.ObservedAt.UnixMilli(), ExpiresAtMs: doc.ObservedAt.Add(15 * time.Minute).UnixMilli()}
+		id := previous[key]
+		if sub.officialIDs != nil {
+			id = previousOfficial[p.StableKey]
+			if p.StableKey != "" && sub.officialIDs[p.StableKey] != "" {
+				return errors.New("官方额度池身份重复")
+			}
+		}
+		if id == "" {
+			id = "subscription:" + sub.ID + ":" + rand.Text()
+		}
+		if sub.officialIDs != nil && p.StableKey != "" {
+			sub.officialIDs[p.StableKey] = id
+		}
+		q := domain.QuotaItemView{ID: id, ProviderKind: "subscription", Provider: sub.Provider, Account: sub.Account, AccountID: sub.ID, Scope: QuotaScopeGlobal, Source: source, Name: p.Pool, Models: strings.Join(p.Models, "、"), Shared: p.Shared || len(p.Models) > 1, Unit: p.Unit, Status: "unknown", UpdatedAtMs: doc.ObservedAt.UnixMilli(), ExpiresAtMs: doc.ObservedAt.Add(15 * time.Minute).UnixMilli()}
 		if p.ResetAt != nil {
 			if p.ResetAt.UnixMilli() <= 0 {
 				return errors.New("重置时间无效")
@@ -222,19 +263,22 @@ func (sub *SubscriptionRecord) fillPools(doc subscriptionExport, source string) 
 		default:
 			return errors.New("不支持的额度单位")
 		}
+		q.ValueState = domain.QuotaValueMissing
 		if p.Remaining != nil {
+			q.ValueState = domain.QuotaValueExactOnly
 			q.Remaining = *p.Remaining
 			if q.Remaining < 0 || q.Limit > 0 && q.Remaining > q.Limit || (q.Unit == "requests" || q.Unit == "tokens") && (math.Trunc(q.Remaining) != q.Remaining || math.Trunc(q.Limit) != q.Limit) {
 				return errors.New("剩余额度或上限无效")
 			}
 			q.Status = "remaining"
 			if q.Limit > 0 {
+				q.ValueState = domain.QuotaValueRatio
 				q.Used = q.Limit - q.Remaining
 				q.Ratio = q.Used / q.Limit
 				q.Status = "ok"
 			}
 		}
-		sub.Pools = append(sub.Pools, q)
+		sub.Pools = append(sub.Pools, domain.ApplyQuotaFreshness(q, now.UnixMilli()))
 	}
 	return nil
 }

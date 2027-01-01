@@ -42,12 +42,17 @@ const (
 
 // SessionEvent 是所有数据源适配器输出的标准化强类型事件，不含任何特定 Agent 私有字段
 type SessionEvent struct {
-	ID         string    `json:"id"`
-	Source     string    `json:"source"`
-	SessionID  string    `json:"sessionId"`
-	SubagentID string    `json:"subagentId,omitempty"`
-	Type       EventType `json:"type"`
-	Timestamp  time.Time `json:"timestamp"`
+	SourceInstanceID uint64 `json:"-"`
+	// 仅由可信适配器接线赋值，忽略日志中的同名字段。
+	AdapterKind string    `json:"-"`
+	SourceID    string    `json:"-"`
+	IsMock      bool      `json:"-"`
+	ID          string    `json:"id"`
+	Source      string    `json:"source"`
+	SessionID   string    `json:"sessionId"`
+	SubagentID  string    `json:"subagentId,omitempty"`
+	Type        EventType `json:"type"`
+	Timestamp   time.Time `json:"timestamp"`
 
 	Meta          *SessionMetaPayload   `json:"meta,omitempty"`
 	TokenUsage    *TokenUsagePayload    `json:"tokenUsage,omitempty"`
@@ -64,20 +69,23 @@ type SessionEvent struct {
 
 // SessionMetaPayload 描述会话的基础元信息与文件路径
 type SessionMetaPayload struct {
-	Name         string    `json:"name"`
-	ExplicitName bool      `json:"explicitName,omitempty"`
-	ProjectName  string    `json:"projectName,omitempty"`
-	ProjectPath  string    `json:"projectPath"`
-	LogPath      string    `json:"logPath"`
-	Model        string    `json:"model"`
-	LastPrompt   string    `json:"lastPrompt,omitempty"`
-	PID          int       `json:"pid,omitempty"`
-	Status       string    `json:"status,omitempty"`
-	StartedAt    time.Time `json:"startedAt,omitempty"`
+	Name               string    `json:"name"`
+	ExplicitName       bool      `json:"explicitName,omitempty"`
+	ProjectName        string    `json:"projectName,omitempty"`
+	ProjectPath        string    `json:"projectPath"`
+	LogPath            string    `json:"logPath"`
+	Model              string    `json:"model"`
+	ModelTimeEstimated bool      `json:"-"` // 缺少原始时刻时，回放时间不能作为模型切换边界
+	LastPrompt         string    `json:"lastPrompt,omitempty"`
+	PID                int       `json:"pid,omitempty"`
+	Status             string    `json:"status,omitempty"`
+	StartedAt          time.Time `json:"startedAt,omitempty"`
 }
 
 // TokenUsagePayload 描述单次模型响应的上下文、Token 用量与请求速度指标
 type TokenUsagePayload struct {
+	ModelTimeEstimated    bool   `json:"-"`
+	InclusiveInput        bool   `json:"-"`
 	RequestID             string `json:"requestId,omitempty"`
 	MessageID             string `json:"messageId"`
 	Model                 string `json:"model"`
@@ -115,16 +123,28 @@ type QuotaPayload struct {
 	UpdatedAtMs  int64   `json:"updatedAtMs"`
 }
 
+// ModelUsage 是同一累计快照中一个模型的用量，原生金额缺失与明确为零不同。
+type ModelUsage struct {
+	Model                                                           string
+	InputTokens, CacheCreationTokens, CacheReadTokens, OutputTokens int64
+	CostUSD                                                         float64
+	HasCost                                                         bool
+}
+
 // CostStatePayload 描述数据源原生提供的累计费用、用量汇总与上下文窗口元数据
 type CostStatePayload struct {
-	Model               string  `json:"model,omitempty"`
-	ContextWindow       int     `json:"contextWindow,omitempty"`
-	TotalCostUSD        float64 `json:"totalCostUsd"`
-	HasUnknownModelCost bool    `json:"hasUnknownModelCost"`
-	InputTokens         int64   `json:"inputTokens"`
-	OutputTokens        int64   `json:"outputTokens"`
-	CacheCreationTokens int64   `json:"cacheCreationTokens"`
-	CacheReadTokens     int64   `json:"cacheReadTokens"`
+	ModelTimeEstimated  bool         `json:"-"` // 会话头附带的窗口沿用模型时间可信度
+	HasAmount           bool         `json:"-"`
+	InclusiveInput      bool         `json:"-"`
+	Models              []ModelUsage `json:"-"`
+	Model               string       `json:"model,omitempty"`
+	ContextWindow       int          `json:"contextWindow,omitempty"`
+	TotalCostUSD        float64      `json:"totalCostUsd"`
+	HasUnknownModelCost bool         `json:"hasUnknownModelCost"`
+	InputTokens         int64        `json:"inputTokens"`
+	OutputTokens        int64        `json:"outputTokens"`
+	CacheCreationTokens int64        `json:"cacheCreationTokens"`
+	CacheReadTokens     int64        `json:"cacheReadTokens"`
 }
 
 // ToolCallPayload 描述一次工具调用发起节点
@@ -138,6 +158,9 @@ type ToolCallPayload struct {
 
 // ToolResultPayload 描述一次工具调用返回结果节点
 type ToolResultPayload struct {
+	AdapterKind      string `json:"-"`
+	IsMock           bool   `json:"-"`
+	HTTPCode         int    `json:"httpCode,omitempty"`
 	ToolUseID        string `json:"toolUseId"`
 	ToolName         string `json:"toolName,omitempty"`
 	IsError          bool   `json:"isError"`
@@ -166,12 +189,16 @@ type SubagentPayload struct {
 
 // CompactPayload 描述一次上下文压缩边界节点
 type CompactPayload struct {
-	Summary    string `json:"summary"`
-	PostTokens int64  `json:"postTokens,omitempty"`
+	TimeEstimated bool   `json:"-"`
+	Summary       string `json:"summary"`
+	PostTokens    int64  `json:"postTokens,omitempty"`
 }
 
 // ErrorPayload 描述 API 错误、工具异常或重试信息
 type ErrorPayload struct {
+	AdapterKind  string `json:"-"`
+	IsMock       bool   `json:"-"`
+	HTTPCode     int    `json:"httpCode,omitempty"`
 	Message      string `json:"message"`
 	Detail       string `json:"detail,omitempty"`
 	RetryAttempt int    `json:"retryAttempt,omitempty"`
@@ -187,46 +214,65 @@ type UserPromptPayload struct {
 
 // RequestMetricPayload 描述单次 LLM API 请求的速度、Token 与状态指标（去重后 1:1 映射）
 type RequestMetricPayload struct {
-	RequestID           string    `json:"requestId"`
-	Model               string    `json:"model"`
-	StartedAt           time.Time `json:"startedAt,omitempty"`
-	CompletedAt         time.Time `json:"completedAt,omitempty"`
-	TotalDurationMs     int64     `json:"totalDurationMs"`
-	TTFTMs              int64     `json:"ttftMs"`
-	TTFTApproximate     bool      `json:"ttftApproximate"`
-	ThinkingMs          int64     `json:"thinkingMs,omitempty"`
-	ToolStreamMs        int64     `json:"toolStreamMs,omitempty"`
-	InputTokens         int64     `json:"inputTokens"`
-	CacheCreationTokens int64     `json:"cacheCreationTokens"`
-	CacheReadTokens     int64     `json:"cacheReadTokens"`
-	OutputTokens        int64     `json:"outputTokens"`
-	Status              string    `json:"status"`
-	ErrorSummary        string    `json:"errorSummary,omitempty"`
-	IsSubagent          bool      `json:"isSubagent"`
-	SubagentName        string    `json:"subagentName,omitempty"`
-	NativeContextWindow int       `json:"nativeContextWindow,omitempty"`
+	// 已按含缓存总量协调，补报可使非缓存列下降。
+	EstimatedDuration   bool          `json:"-"`
+	ModelTimeEstimated  bool          `json:"-"`
+	ModelInherited      bool          `json:"-"` // 补报沿用已有显式模型，不代表本行确认了模型
+	UsageAt             time.Time     `json:"-"` // 首次有用量的原始时刻，不随终态或补时后移
+	InferredModel       bool          `json:"-"`
+	InclusiveInput      bool          `json:"-"`
+	AdapterKind         string        `json:"-"`
+	IsMock              bool          `json:"-"`
+	HTTPCode            int           `json:"httpCode,omitempty"`
+	ErrorCategory       ErrorCategory `json:"errorCategory,omitempty"`
+	RequestID           string        `json:"requestId"`
+	Model               string        `json:"model"`
+	StartedAt           time.Time     `json:"startedAt,omitempty"`
+	EstimatedEnd        bool          `json:"-"` // 完成时间可能继承自另一行，独立于当前模型证据
+	CompletedAt         time.Time     `json:"completedAt,omitempty"`
+	TotalDurationMs     int64         `json:"totalDurationMs"`
+	TTFTMs              int64         `json:"ttftMs"`
+	TTFTApproximate     bool          `json:"ttftApproximate"`
+	ThinkingMs          int64         `json:"thinkingMs,omitempty"`
+	ToolStreamMs        int64         `json:"toolStreamMs,omitempty"`
+	InputTokens         int64         `json:"inputTokens"`
+	CacheCreationTokens int64         `json:"cacheCreationTokens"`
+	CacheReadTokens     int64         `json:"cacheReadTokens"`
+	OutputTokens        int64         `json:"outputTokens"`
+	Status              string        `json:"status"`
+	ErrorSummary        string        `json:"errorSummary,omitempty"`
+	IsSubagent          bool          `json:"isSubagent"`
+	SubagentName        string        `json:"subagentName,omitempty"`
+	NativeContextWindow int           `json:"nativeContextWindow,omitempty"`
 }
 
 // QuotaUpdatePayload 描述从被动原生日志或外部只读接口获取的额度快照更新
 type QuotaUpdatePayload struct {
-	AccountID     string  `json:"accountId,omitempty"`
-	Account       string  `json:"account,omitempty"`
-	Provider      string  `json:"provider,omitempty"`
-	Models        string  `json:"models,omitempty"`
-	Shared        bool    `json:"shared,omitempty"`
-	ID            string  `json:"id"`
-	Name          string  `json:"name"`
-	Scope         string  `json:"scope"`
-	ProviderKind  string  `json:"providerKind"`
-	Unit          string  `json:"unit"`
-	Used          float64 `json:"used"`
-	Limit         float64 `json:"limit"`
-	Remaining     float64 `json:"remaining"`
-	Ratio         float64 `json:"ratio"`
-	ResetAtMs     int64   `json:"resetAtMs,omitempty"`
-	WarnThreshold float64 `json:"warnThreshold,omitempty"`
-	RedThreshold  float64 `json:"redThreshold,omitempty"`
-	Status        string  `json:"status"`
-	ErrorMessage  string  `json:"errorMessage,omitempty"`
-	UpdatedAtMs   int64   `json:"updatedAtMs"`
+	// 新鲜度和重置状态由 Hub 根据原始采集时间计算。
+	ValueState        QuotaValueState   `json:"valueState,omitempty"`
+	AttemptState      QuotaAttemptState `json:"attemptState,omitempty"`
+	ExpiresAtMs       int64             `json:"expiresAtMs,omitempty"`
+	LastAttemptAtMs   int64             `json:"lastAttemptAtMs,omitempty"`
+	ErrorCode         string            `json:"errorCode,omitempty"`
+	ConsecutiveErrors int               `json:"consecutiveErrors,omitempty"`
+	AccountID         string            `json:"accountId,omitempty"`
+	Account           string            `json:"account,omitempty"`
+	Provider          string            `json:"provider,omitempty"`
+	Models            string            `json:"models,omitempty"`
+	Shared            bool              `json:"shared,omitempty"`
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	Scope             string            `json:"scope"`
+	ProviderKind      string            `json:"providerKind"`
+	Unit              string            `json:"unit"`
+	Used              float64           `json:"used"`
+	Limit             float64           `json:"limit"`
+	Remaining         float64           `json:"remaining"`
+	Ratio             float64           `json:"ratio"`
+	ResetAtMs         int64             `json:"resetAtMs,omitempty"`
+	WarnThreshold     float64           `json:"warnThreshold,omitempty"`
+	RedThreshold      float64           `json:"redThreshold,omitempty"`
+	Status            string            `json:"status"`
+	ErrorMessage      string            `json:"errorMessage,omitempty"`
+	UpdatedAtMs       int64             `json:"updatedAtMs"`
 }

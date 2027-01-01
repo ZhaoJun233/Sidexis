@@ -1,28 +1,23 @@
 package domain
 
 import (
+	"fmt"
 	"math"
 	"regexp"
 	"strings"
 )
 
 var (
-	// 匹配 Windows 反斜杠（含 JSON 双反斜杠转义）和正斜杠用户目录路径
 	reWinBackslashUser = regexp.MustCompile(`(?i)(\\{1,2}users\\{1,2})([^\\/\s"'` + "`" + `:,;)\]}]+)`)
 	reWinSlashUser     = regexp.MustCompile(`(?i)([a-z]:/users/)([^\\/\s"'` + "`" + `:,;)\]}]+)`)
 	reUnixUser         = regexp.MustCompile(`(/(?:Users|home)/)([^\\/\s"'` + "`" + `:,;)\]}]+)`)
-
-	// 匹配常见 API 密钥前缀与 Bearer 凭据
-	reBearerToken = regexp.MustCompile(`(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
-	reKnownKeys   = regexp.MustCompile(`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|gh[pou]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b`)
-
-	// 匹配疑似高熵长串候选词（不含空白与路径分隔符）
-	reCandidateToken = regexp.MustCompile(`[A-Za-z0-9_+/=-]{32,}`)
-	// 排除标准 UUID 及纯十六进制短哈希误伤
-	reUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	reBearerToken      = regexp.MustCompile(`(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	reKnownKeys        = regexp.MustCompile(`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|gh[pou]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b`)
+	reCandidateToken   = regexp.MustCompile(`[A-Za-z0-9_+/=-]{32,}`)
+	reUUID             = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
-// RedactText 对任意文本执行隐私脱敏，替换用户目录名与常见密钥凭据
+// RedactText 仅供文本检查，隐私快照独立投影。
 func RedactText(input string) string {
 	if input == "" {
 		return ""
@@ -41,215 +36,135 @@ func RedactText(input string) string {
 	return out
 }
 
-// RedactSnapshot 对推送给前端的完整快照返回脱敏副本，不修改原始状态
-func RedactSnapshot(snap AppSnapshot) AppSnapshot {
-	if len(snap.Sessions) > 0 {
-		sessions := make([]SessionSummary, len(snap.Sessions))
-		for i, s := range snap.Sessions {
-			s.Source = RedactText(s.Source)
-			s.Model = RedactText(s.Model)
-			s.Name = RedactText(s.Name)
-			s.DefaultName = RedactText(s.DefaultName)
-			s.ProjectName = RedactText(s.ProjectName)
-			s.ProjectPath = RedactText(s.ProjectPath)
-			sessions[i] = s
-		}
-		snap.Sessions = sessions
+func privateCategory(c ErrorCategory) ErrorCategory {
+	switch c {
+	case ErrorRateLimit, ErrorTimeout, ErrorNetwork, ErrorPermissionDenied, ErrorToolFailure, ErrorContextLimit, ErrorOther:
+		return c
 	}
-
-	if snap.ActiveSession != nil {
-		sv := *snap.ActiveSession
-		sv.Source = RedactText(sv.Source)
-		sv.Model = RedactText(sv.Model)
-		sv.Name = RedactText(sv.Name)
-		sv.DefaultName = RedactText(sv.DefaultName)
-		sv.ProjectPath = RedactText(sv.ProjectPath)
-		sv.LogPath = RedactText(sv.LogPath)
-
-		if len(sv.Subagents) > 0 {
-			subs := make([]SubagentView, len(sv.Subagents))
-			for i, sa := range sv.Subagents {
-				sa.AgentType = RedactText(sa.AgentType)
-				sa.Model = RedactText(sa.Model)
-				sa.Name = RedactText(sa.Name)
-				sa.ActionSummary = RedactText(sa.ActionSummary)
-				subs[i] = sa
-			}
-			sv.Subagents = subs
-		}
-
-		if len(sv.ArchivedSubagents) > 0 {
-			archived := make([]SubagentView, len(sv.ArchivedSubagents))
-			for i, sa := range sv.ArchivedSubagents {
-				sa.AgentType = RedactText(sa.AgentType)
-				sa.Model = RedactText(sa.Model)
-				sa.Name = RedactText(sa.Name)
-				sa.ActionSummary = RedactText(sa.ActionSummary)
-				archived[i] = sa
-			}
-			sv.ArchivedSubagents = archived
-		}
-
-		if len(sv.Logs) > 0 {
-			logs := make([]LogEntry, len(sv.Logs))
-			for i, entry := range sv.Logs {
-				entry.SubagentName = RedactText(entry.SubagentName)
-				entry.ToolName = RedactText(entry.ToolName)
-				entry.Title = RedactText(entry.Title)
-				entry.Summary = RedactText(entry.Summary)
-				entry.Detail = RedactText(entry.Detail)
-				entry.RawPayload = RedactText(entry.RawPayload)
-				logs[i] = entry
-			}
-			sv.Logs = logs
-		}
-
-		if len(sv.Requests) > 0 {
-			reqs := make([]RequestMetricView, len(sv.Requests))
-			for i, r := range sv.Requests {
-				r.Source = RedactText(r.Source)
-				r.Model = RedactText(r.Model)
-				r.SessionName = RedactText(r.SessionName)
-				r.SubagentName = RedactText(r.SubagentName)
-				r.ErrorSummary = RedactText(r.ErrorSummary)
-				reqs[i] = r
-			}
-			sv.Requests = reqs
-		}
-		snap.ActiveSession = &sv
-	}
-
-	if len(snap.Quotas) > 0 {
-		quotas := make([]QuotaItemView, len(snap.Quotas))
-		for i, q := range snap.Quotas {
-			if q.AccountID != "" {
-				q.Account = "账号 · " + shortAccount(q.AccountID)
-				q.Name, q.Models = "额度池", ""
-			} else {
-				q.Name = RedactText(q.Name)
-			}
-			q.Scope = RedactText(q.Scope)
-			q.Unit = RedactText(q.Unit)
-			q.ErrorMessage = RedactText(q.ErrorMessage)
-			quotas[i] = q
-		}
-		snap.Quotas = quotas
-	}
-
-	if snap.Rules != nil {
-		redacted := RedactRules(*snap.Rules)
-		snap.Rules = &redacted
-	}
-
-	snap.Config = RedactConfig(snap.Config)
-	return snap
+	return ""
 }
 
-// RedactRules 对规则文件只读探测结果返回脱敏副本，隐私模式下仅保留数量，隐藏具体文件列表与路径线索
-func RedactRules(view AgentRulesView) AgentRulesView {
-	view.GlobalFiles = nil
-	view.WorkspaceFiles = nil
-	return view
-}
-
-func shortAccount(id string) string { return id[:min(6, len(id))] }
-
-func RedactConfig(cfg ConfigSummary) ConfigSummary {
-	cfg.Subscriptions = append([]SubscriptionAccount(nil), cfg.Subscriptions...)
-	for i, sub := range cfg.Subscriptions {
-		cfg.Subscriptions[i].Account = "账号 · " + shortAccount(sub.ID)
-		cfg.Subscriptions[i].Plan = ""
-	}
-	cfg.QuotaRules = append([]QuotaRuleSummary{}, cfg.QuotaRules...)
-	for index := range cfg.QuotaRules {
-		rule := &cfg.QuotaRules[index]
-		for _, field := range []*string{&rule.Name, &rule.Scope, &rule.Endpoint, &rule.AuthHeader, &rule.SecretEnv, &rule.UsedPath, &rule.LimitPath, &rule.RemainingPath, &rule.ResetAtPath} {
-			*field = RedactText(*field)
+func privateRequests(rows []RequestMetricView) []RequestMetricView {
+	out := make([]RequestMetricView, len(rows))
+	for i, r := range rows {
+		out[i] = RequestMetricView{RowKey: r.ViewKey(), ErrorCategory: privateCategory(r.ErrorCategory), ID: fmt.Sprint(i), SessionID: r.SessionID, SessionName: "会话", SubagentID: r.SubagentID, IsSubagent: r.IsSubagent,
+			TimestampMs: r.TimestampMs, TotalDurationMs: r.TotalDurationMs, TTFTMs: r.TTFTMs, TTFTApproximate: r.TTFTApproximate, ThinkingMs: r.ThinkingMs, ToolStreamMs: r.ToolStreamMs,
+			TokensPerSec: r.TokensPerSec, TokensPerSecApprox: r.TokensPerSecApprox, InputTokens: r.InputTokens, CacheCreationTokens: r.CacheCreationTokens, CacheReadTokens: r.CacheReadTokens, OutputTokens: r.OutputTokens, CostUSD: r.CostUSD, HasCost: r.HasCost}
+		switch r.Status {
+		case "ok", "error", "rate_limited":
+			out[i].Status = r.Status
+		default:
+			out[i].Status = "unknown"
 		}
-	}
-	cfg.CustomPricing = append([]ModelPricingRule{}, cfg.CustomPricing...)
-	for index := range cfg.CustomPricing {
-		cfg.CustomPricing[index].Pattern = RedactText(cfg.CustomPricing[index].Pattern)
-	}
-	windows := make(map[string]int, len(cfg.ModelWindowOverrides))
-	for name, size := range cfg.ModelWindowOverrides {
-		windows[RedactText(name)] = size
-	}
-	cfg.ModelWindowOverrides = windows
-	if len(cfg.Agents) > 0 {
-		agents := make([]AgentSourceConfig, len(cfg.Agents))
-		for i, ag := range cfg.Agents {
-			ag.Name = RedactText(ag.Name)
-			ag.LogDir = RedactText(ag.LogDir)
-			agents[i] = ag
-		}
-		cfg.Agents = agents
-	}
-
-	if len(cfg.HiddenSessions) > 0 {
-		hidden := make([]HiddenSessionView, len(cfg.HiddenSessions))
-		for i, hs := range cfg.HiddenSessions {
-			hs.Source = RedactText(hs.Source)
-			hs.Name = RedactText(hs.Name)
-			hidden[i] = hs
-		}
-		cfg.HiddenSessions = hidden
-	}
-
-	// 隐私模式下完整遮盖 WebDAV 连接端点、远端路径、用户名与凭据环境变量名，防止投屏泄露私服或身份线索
-	if cfg.WebDAVSync.Endpoint != "" {
-		cfg.WebDAVSync.Endpoint = "[REDACTED]"
-	}
-	if cfg.WebDAVSync.RemotePath != "" {
-		cfg.WebDAVSync.RemotePath = "[REDACTED]"
-	}
-	if cfg.WebDAVSync.Username != "" {
-		cfg.WebDAVSync.Username = "[REDACTED]"
-	}
-	if cfg.WebDAVSync.SecretEnv != "" {
-		cfg.WebDAVSync.SecretEnv = "[REDACTED]"
-	}
-
-	return cfg
-}
-
-// RedactDiscoveredAgents 对本机自动探测候选列表返回脱敏副本，不修改缓存原值
-func RedactDiscoveredAgents(items []DiscoveredAgentView) []DiscoveredAgentView {
-	if len(items) == 0 {
-		return items
-	}
-	out := make([]DiscoveredAgentView, len(items))
-	for i, it := range items {
-		it.DisplayName = RedactText(it.DisplayName)
-		it.SuggestedName = RedactText(it.SuggestedName)
-		it.MatchedAgentName = RedactText(it.MatchedAgentName)
-		it.DetectedPath = RedactText(it.DetectedPath)
-		it.RealLogPath = RedactText(it.RealLogPath)
-		it.SharedWithLabel = RedactText(it.SharedWithLabel)
-		out[i] = it
 	}
 	return out
 }
 
-// RedactQueryResult 对跨会话查询结果返回脱敏副本，不修改原始数据
-func RedactQueryResult(res QueryResult) QueryResult {
-	if len(res.Items) == 0 {
-		return res
+func privateSubagents(rows []SubagentView) []SubagentView {
+	out := make([]SubagentView, len(rows))
+	for i, s := range rows {
+		out[i] = SubagentView{ID: s.ID, ParentID: s.ParentID, Name: fmt.Sprintf("子任务 · %d", i+1), SpawnDepth: s.SpawnDepth, IsAsync: s.IsAsync, Status: s.Status, StartedAtMs: s.StartedAtMs, UpdatedAtMs: s.UpdatedAtMs, FinishedAtMs: s.FinishedAtMs, DurationMs: s.DurationMs, Archived: s.Archived}
 	}
-	items := make([]RequestMetricView, len(res.Items))
-	for i, r := range res.Items {
-		r.Source = RedactText(r.Source)
-		r.Model = RedactText(r.Model)
-		r.SessionName = RedactText(r.SessionName)
-		r.SubagentName = RedactText(r.SubagentName)
-		r.ErrorSummary = RedactText(r.ErrorSummary)
-		items[i] = r
-	}
-	res.Items = items
-	return res
+	return out
 }
 
-// looksLikeHighEntropySecret 启发式识别长高熵凭据，避免误伤常规 UUID 或单一字符集标识符
+// 新增自由文本字段默认不进入隐私快照。会话标识仅用于受控操作。
+func RedactSnapshot(s AppSnapshot) AppSnapshot {
+	out := AppSnapshot{ViewGeneration: s.ViewGeneration, GeneratedAtMs: s.GeneratedAtMs, ActiveSessionID: s.ActiveSessionID, Pinned: s.Pinned, MockActive: s.MockActive, WideMode: s.WideMode, DiscoverySummary: s.DiscoverySummary, Config: RedactConfig(s.Config), Sessions: make([]SessionSummary, len(s.Sessions)), Quotas: make([]QuotaItemView, len(s.Quotas))}
+	activeName := "会话"
+	for i, v := range s.Sessions {
+		name := fmt.Sprintf("会话 · %d", i+1)
+		if v.ID == s.ActiveSessionID {
+			activeName = name
+		}
+		out.Sessions[i] = SessionSummary{ID: v.ID, Name: name, Status: privateStatus(v.Status), CurrentTokens: v.CurrentTokens, WindowTokens: v.WindowTokens, ContextRatio: v.ContextRatio, AlertLevel: v.AlertLevel, RunningSubagents: v.RunningSubagents, UpdatedAtMs: v.UpdatedAtMs}
+	}
+	if v := s.ActiveSession; v != nil {
+		logs := make([]LogEntry, len(v.Logs))
+		for i, l := range v.Logs {
+			logs[i] = LogEntry{ErrorCategory: privateCategory(l.ErrorCategory), ID: fmt.Sprint(i), TimestampMs: l.TimestampMs, SubagentID: l.SubagentID, Title: "执行记录", IsError: l.IsError}
+			switch l.Kind {
+			case "error", "tool_call", "tool_result", "subagent", "user", "assistant", "system", "permission", "compact", "request":
+				logs[i].Kind = l.Kind
+			default:
+				logs[i].Kind = "other"
+			}
+		}
+		out.ActiveSession = &SessionView{ID: v.ID, Name: activeName, Status: privateStatus(v.Status), StartedAtMs: v.StartedAtMs, UpdatedAtMs: v.UpdatedAtMs, Context: v.Context, Speed: v.Speed, Subagents: privateSubagents(v.Subagents), ArchivedSubagents: privateSubagents(v.ArchivedSubagents), Logs: logs, Requests: privateRequests(v.Requests), PendingPermissionCount: v.PendingPermissionCount, ErrorCount: v.ErrorCount}
+	}
+	for i, q := range s.Quotas {
+		v := QuotaItemView{UnknownCostRequests: q.UnknownCostRequests, PartialCost: q.PartialCost, ID: q.ID, AccountID: q.AccountID, Name: "额度池", Shared: q.Shared, ValueState: q.ValueState, Freshness: q.Freshness, AttemptState: q.AttemptState, LastAttemptAtMs: q.LastAttemptAtMs, ConsecutiveErrors: q.ConsecutiveErrors, ResetPassed: q.ResetPassed, UpdatedAtMs: q.UpdatedAtMs, ExpiresAtMs: q.ExpiresAtMs, ResetAtMs: q.ResetAtMs, Used: q.Used, Limit: q.Limit, Remaining: q.Remaining, Ratio: q.Ratio, WarnThreshold: q.WarnThreshold, RedThreshold: q.RedThreshold, Status: privateStatus(q.Status)}
+		if q.AccountID != "" {
+			v.Account = "账号 · " + shortAccount(q.AccountID)
+		}
+		switch q.ProviderKind {
+		case "subscription", "native", "local_budget", "openrouter", "new_api", "custom_http":
+			v.ProviderKind = q.ProviderKind
+		}
+		switch q.Unit {
+		case "usd", "percent", "tokens", "requests", "credits":
+			v.Unit = q.Unit
+		}
+		out.Quotas[i] = v
+	}
+	if s.Rules != nil {
+		r := RedactRules(*s.Rules)
+		out.Rules = &r
+	}
+	return out
+}
+
+func privateStatus(status string) string {
+	switch status {
+	case "ok", "warn", "critical", "error", "remaining", "stale", "running", "idle", "completed", "waiting_permission", "interrupted", "active":
+		return status
+	}
+	return "unknown"
+}
+
+func RedactRules(v AgentRulesView) AgentRulesView {
+	return AgentRulesView{GlobalCount: v.GlobalCount, WorkspaceCount: v.WorkspaceCount, CheckedAtMs: v.CheckedAtMs}
+}
+
+func shortAccount(id string) string { return id[:min(6, len(id))] }
+
+func RedactConfig(c ConfigSummary) ConfigSummary {
+	out := ConfigSummary{WarnThreshold: c.WarnThreshold, RedThreshold: c.RedThreshold, Currency: c.Currency, ExchangeRate: c.ExchangeRate, QuotaAutoPollEnabled: c.QuotaAutoPollEnabled, QuotaPollIntervalSec: c.QuotaPollIntervalSec, BackdropMode: c.BackdropMode, Theme: c.Theme, AlwaysOnTop: c.AlwaysOnTop, DND: c.DND, PrivacyMode: c.PrivacyMode, HideCost: c.HideCost, Collapsed: c.Collapsed, DockEdge: c.DockEdge, Hotkey: c.Hotkey, AutoStart: c.AutoStart, AutoStartState: c.AutoStartState, MockMode: c.MockMode,
+		Agents: []AgentSourceConfig{}, HiddenSessions: []HiddenSessionView{}, QuotaRules: []QuotaRuleSummary{}, CustomPricing: []ModelPricingRule{}, ModelWindowOverrides: map[string]int{}, WebDAVSync: WebDAVSyncSummary{HasPassword: c.WebDAVSync.HasPassword, LastSyncAtMs: c.WebDAVSync.LastSyncAtMs}}
+	// 保留遮盖标记，防止切换后旧表单误清空真实配置。
+	if len(c.CustomPricing) > 0 {
+		out.CustomPricing = []ModelPricingRule{{Pattern: "[REDACTED]"}}
+	}
+	if len(c.ModelWindowOverrides) > 0 {
+		out.ModelWindowOverrides["[REDACTED]"] = 0
+	}
+	for _, sub := range c.Subscriptions {
+		out.Subscriptions = append(out.Subscriptions, SubscriptionAccount{ID: sub.ID, Account: "账号 · " + shortAccount(sub.ID), Linked: sub.Linked})
+	}
+	for i, r := range c.QuotaRules {
+		out.QuotaRules = append(out.QuotaRules, QuotaRuleSummary{ID: r.ID, Name: fmt.Sprintf("规则 · %d", i+1), Kind: r.Kind, Enabled: r.Enabled, HasSecret: r.HasSecret, WarnThreshold: r.WarnThreshold, RedThreshold: r.RedThreshold})
+	}
+	for i, a := range c.Agents {
+		out.Agents = append(out.Agents, AgentSourceConfig{ID: a.ID, Name: fmt.Sprintf("数据源 · %d", i+1), Kind: a.Kind, Enabled: a.Enabled})
+	}
+	for i, h := range c.HiddenSessions {
+		out.HiddenSessions = append(out.HiddenSessions, HiddenSessionView{SessionID: h.SessionID, Name: fmt.Sprintf("会话 · %d", i+1), HiddenAtMs: h.HiddenAtMs})
+	}
+	return out
+}
+
+func RedactDiscoveredAgents(items []DiscoveredAgentView) []DiscoveredAgentView {
+	out := make([]DiscoveredAgentView, len(items))
+	for i, a := range items {
+		out[i] = DiscoveredAgentView{CandidateID: a.CandidateID, Kind: a.Kind, DisplayName: fmt.Sprintf("数据源 · %d", i+1), Supported: a.Supported, IsSymlink: a.IsSymlink, CLIInstalled: a.CLIInstalled, SessionFileCount: a.SessionFileCount, LastActiveMs: a.LastActiveMs, Status: a.Status, MatchedAgentID: a.MatchedAgentID}
+	}
+	return out
+}
+
+func RedactQueryResult(res QueryResult) QueryResult {
+	return QueryResult{SnapshotGeneration: res.SnapshotGeneration, Truncated: res.Truncated, Range: res.Range, GeneratedAtMs: res.GeneratedAtMs, KPI: res.KPI, Items: privateRequests(res.Items)}
+}
+
 func looksLikeHighEntropySecret(tok string) bool {
 	if len(tok) < 32 || reUUID.MatchString(tok) {
 		return false
@@ -269,7 +184,6 @@ func looksLikeHighEntropySecret(tok string) bool {
 			hasDigit = true
 		}
 	}
-	// 至少同时包含大写、小写与数字，才进一步计算香农熵
 	if !(hasUpper && hasLower && hasDigit) {
 		return false
 	}

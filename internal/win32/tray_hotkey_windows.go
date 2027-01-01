@@ -179,12 +179,14 @@ type iconInfo struct {
 
 // TrayState 保存系统托盘右键菜单勾选状态与悬停提示
 type TrayState struct {
-	NoticeStyle NoticeStyle
-	Collapsed   bool
-	AlwaysOnTop bool
-	DND         bool
-	AutoStart   bool
-	Tooltip     string
+	NoticeStyle       NoticeStyle
+	Collapsed         bool
+	AlwaysOnTop       bool
+	Private           bool
+	DND               bool
+	AutoStartReadOnly bool
+	AutoStart         bool
+	Tooltip           string
 }
 
 // TrayCallbacks 定义托盘菜单与全局热键触发后的异步回调
@@ -386,13 +388,20 @@ func (t *TrayHost) UpdateState(state TrayState) {
 	if state.Tooltip == "" {
 		state.Tooltip = t.state.Tooltip
 	}
+	if state.Private || state.DND {
+		t.pendingBalloon = nil
+	}
 	t.state = state
 	hwnd := t.hwnd
 	closed := t.closed
 	t.mu.Unlock()
 
 	if !closed && hwnd != 0 {
-		procPostMessageW.Call(uintptr(hwnd), wmUpdateTip, 0, 0)
+		var dismiss uintptr
+		if state.DND || state.Private {
+			dismiss = 1
+		}
+		procPostMessageW.Call(uintptr(hwnd), wmUpdateTip, dismiss, 0)
 	}
 }
 
@@ -440,6 +449,10 @@ func (t *TrayHost) ShowBalloon(title, body string) error {
 	if t.closed || t.hwnd == 0 {
 		t.mu.Unlock()
 		return errors.New("托盘尚未就绪，无法发送降级气泡")
+	}
+	if t.state.DND || t.state.Private {
+		t.mu.Unlock()
+		return nil
 	}
 	t.pendingBalloon = &balloonRequest{title: title, body: body}
 	hwnd := t.hwnd
@@ -632,7 +645,7 @@ func trayWndProc(hwnd windows.Handle, msg uint32, wparam, lparam uintptr) uintpt
 			host.mu.RLock()
 			state := host.state
 			host.mu.RUnlock()
-			if state.DND {
+			if state.DND || state.Private || wparam != 0 {
 				host.dismissNotice()
 			} else if p := host.popup; p != nil && p.style != state.NoticeStyle {
 				if err := p.applyStyle(state.NoticeStyle); err != nil {
@@ -769,7 +782,11 @@ func (t *TrayHost) showContextMenu(hwnd windows.Handle) {
 	appendMenuItem(hMenuRaw, mfString, menuIDToggleCollapse, toggleLabel)
 	appendMenuItem(hMenuRaw, checkedFlag(st.AlwaysOnTop), menuIDToggleTop, "窗口置顶")
 	appendMenuItem(hMenuRaw, checkedFlag(st.DND), menuIDToggleDND, "勿扰静音")
-	appendMenuItem(hMenuRaw, checkedFlag(st.AutoStart), menuIDToggleAuto, "开机自启动")
+	autoFlags := checkedFlag(st.AutoStart)
+	if st.AutoStartReadOnly {
+		autoFlags |= 1
+	} // MF_GRAYED：登记冲突或无法读取。
+	appendMenuItem(hMenuRaw, autoFlags, menuIDToggleAuto, "开机自启动")
 	procAppendMenuW.Call(hMenuRaw, mfSeparator, 0, 0)
 	appendMenuItem(hMenuRaw, mfString, menuIDQuit, "退出 Sidexis")
 

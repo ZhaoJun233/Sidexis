@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -96,7 +97,22 @@ func (a *App) prepareWebDAVSyncPatch(patch *config.Patch, prevPrivacy bool) erro
 	return nil
 }
 
-// TestWebDAVSync 使用当前表单草稿或已保存设置测试通用 WebDAV 连通性与权限（不落盘、不回显凭据）
+// 隐私切换时同步取消在途请求。
+func (a *App) beginSyncLocked() (context.Context, func()) {
+	ctx, cancel := context.WithCancel(a.runCtx)
+	a.syncBusy = true
+	a.syncCancel = cancel
+	a.wg.Add(1)
+	return ctx, func() {
+		cancel()
+		a.mu.Lock()
+		a.syncCancel = nil
+		a.syncBusy = false
+		a.mu.Unlock()
+		a.wg.Done()
+	}
+}
+
 func (a *App) TestWebDAVSync(draft config.WebDAVSyncPatch) (domain.WebDAVSyncResult, error) {
 	a.mu.Lock()
 	if a.closing || a.runCtx == nil {
@@ -111,19 +127,11 @@ func (a *App) TestWebDAVSync(draft config.WebDAVSyncPatch) (domain.WebDAVSyncRes
 		a.mu.Unlock()
 		return domain.WebDAVSyncResult{}, errors.New("已有配置同步任务正在执行，请稍候")
 	}
-	a.syncBusy = true
-	a.wg.Add(1)
+	runCtx, finish := a.beginSyncLocked()
+	defer finish()
 	saved := a.cfg.WebDAVSync
-	runCtx := a.runCtx
 	httpClient := a.syncHTTPClient
 	a.mu.Unlock()
-
-	defer func() {
-		a.mu.Lock()
-		a.syncBusy = false
-		a.mu.Unlock()
-		a.wg.Done()
-	}()
 
 	candidate := saved
 	var plainOverride *string
@@ -162,6 +170,9 @@ func (a *App) TestWebDAVSync(draft config.WebDAVSyncPatch) (domain.WebDAVSyncRes
 	if err := client.TestConnection(runCtx); err != nil {
 		return domain.WebDAVSyncResult{}, err
 	}
+	if runCtx.Err() != nil {
+		return domain.WebDAVSyncResult{}, errors.New("已取消连接测试")
+	}
 	return domain.WebDAVSyncResult{
 		Action:     "test",
 		RemotePath: normPath,
@@ -184,19 +195,11 @@ func (a *App) PushWebDAVSync() (domain.WebDAVSyncResult, error) {
 		a.mu.Unlock()
 		return domain.WebDAVSyncResult{}, errors.New("已有配置同步任务正在执行，请稍候")
 	}
-	a.syncBusy = true
-	a.wg.Add(1)
+	runCtx, finish := a.beginSyncLocked()
+	defer finish()
 	cfg := a.cfg.Clone()
-	runCtx := a.runCtx
 	httpClient := a.syncHTTPClient
 	a.mu.Unlock()
-
-	defer func() {
-		a.mu.Lock()
-		a.syncBusy = false
-		a.mu.Unlock()
-		a.wg.Done()
-	}()
 
 	client, normPath, err := a.buildWebDAVClient(cfg.WebDAVSync, nil, httpClient)
 	if err != nil {
@@ -218,7 +221,7 @@ func (a *App) PushWebDAVSync() (domain.WebDAVSyncResult, error) {
 	defer a.configMu.Unlock()
 
 	a.mu.Lock()
-	if a.closing || a.cfg.PrivacyMode {
+	if a.closing || a.cfg.PrivacyMode || runCtx.Err() != nil || a.cfg.WebDAVSync != cfg.WebDAVSync {
 		a.mu.Unlock()
 		return domain.WebDAVSyncResult{}, errors.New("隐私模式已开启或应用正在退出")
 	}
@@ -233,7 +236,7 @@ func (a *App) PushWebDAVSync() (domain.WebDAVSyncResult, error) {
 		next.WebDAVSync.LastSyncAtMs = syncedAtMs
 		next.WebDAVSync.LastSyncAction = "push"
 		if cfgPath != "" {
-			if saveErr := config.Save(cfgPath, next); saveErr != nil {
+			if saveErr := a.saveConfig(cfgPath, &next); saveErr != nil {
 				return domain.WebDAVSyncResult{}, saveErr
 			}
 		}
@@ -241,7 +244,7 @@ func (a *App) PushWebDAVSync() (domain.WebDAVSyncResult, error) {
 		a.cfg = next.Clone()
 		a.mu.Unlock()
 		if h != nil && ctx != nil {
-			h.UpdateConfig(ctx, next)
+			a.afterCommit(func() { h.UpdateConfig(ctx, next) })
 		}
 	}
 
@@ -274,19 +277,11 @@ func (a *App) PullWebDAVSync() (domain.WebDAVSyncResult, error) {
 		a.mu.Unlock()
 		return domain.WebDAVSyncResult{}, errors.New("已有配置同步任务正在执行，请稍候")
 	}
-	a.syncBusy = true
-	a.wg.Add(1)
+	runCtx, finish := a.beginSyncLocked()
+	defer finish()
 	cfg := a.cfg.Clone()
-	runCtx := a.runCtx
 	httpClient := a.syncHTTPClient
 	a.mu.Unlock()
-
-	defer func() {
-		a.mu.Lock()
-		a.syncBusy = false
-		a.mu.Unlock()
-		a.wg.Done()
-	}()
 
 	client, normPath, err := a.buildWebDAVClient(cfg.WebDAVSync, nil, httpClient)
 	if err != nil {
@@ -305,21 +300,18 @@ func (a *App) PullWebDAVSync() (domain.WebDAVSyncResult, error) {
 	defer a.configMu.Unlock()
 
 	a.mu.Lock()
-	if a.closing || a.cfg.PrivacyMode {
+	if a.closing || a.cfg.PrivacyMode || runCtx.Err() != nil || a.cfg.WebDAVSync != cfg.WebDAVSync {
 		a.mu.Unlock()
-		return domain.WebDAVSyncResult{}, errors.New("隐私模式已开启或应用正在退出，已取消配置合并")
+		return domain.WebDAVSyncResult{}, errors.New("同步配置或隐私状态已变化，已取消配置合并")
 	}
 	prev := a.cfg.Clone()
 	trayHost := a.trayHost
 	nativeEnabled := !a.disableNative
 	cfgPath := a.cfgPath
-	h := a.hub
-	qMgr := a.quotaMgr
-	ctx := a.runCtx
 	rebind := a.rebind
 	a.mu.Unlock()
 
-	next, err := configsync.ApplySafeBundle(prev, bundle)
+	next, summary, err := configsync.ApplySafeBundleWithSummary(prev, bundle)
 	if err != nil {
 		return domain.WebDAVSyncResult{}, err
 	}
@@ -350,35 +342,18 @@ func (a *App) PullWebDAVSync() (domain.WebDAVSyncResult, error) {
 	}
 
 	if cfgPath != "" {
-		if saveErr := config.Save(cfgPath, next); saveErr != nil {
+		if saveErr := a.saveConfig(cfgPath, &next); saveErr != nil {
 			if hotkeyRebound && rebind != nil {
-				_ = rebind(prev.Hotkey)
+				saveErr = errors.Join(saveErr, rebind(prev.Hotkey))
 			}
 			return domain.WebDAVSyncResult{}, saveErr
 		}
 	}
 
-	a.mu.Lock()
-	a.cfg = next.Clone()
-	if a.loginCancel != nil && next.PrivacyMode {
-		a.loginCancel()
-	}
-	drv := a.driver
-	a.mu.Unlock()
-
-	if h != nil && ctx != nil {
-		h.UpdateConfig(ctx, next)
-	}
-	if qMgr != nil {
-		qMgr.UpdateConfig(next)
-	}
-	if next.DockEdge != prev.DockEdge {
-		a.applyWindowLayout()
-	} else if next.AlwaysOnTop != prev.AlwaysOnTop && drv != nil {
-		drv.SetAlwaysOnTop(next.AlwaysOnTop)
-	}
-	if trayHost != nil {
-		trayHost.UpdateState(a.buildTrayState(next))
+	a.applyConfigCommitted(prev, next, config.Patch{})
+	msg := "已拉取并合并非敏感偏好配置（保留本机路径、凭据、订阅与会话别名）"
+	if summary.PausedQuotaCount > 0 {
+		msg += fmt.Sprintf("，新增或变更的 %d 条外部规则已暂停，请在本机确认后启用", summary.PausedQuotaCount)
 	}
 
 	return domain.WebDAVSyncResult{
@@ -388,7 +363,8 @@ func (a *App) PullWebDAVSync() (domain.WebDAVSyncResult, error) {
 		MergedQuotaCount:   len(bundle.QuotaTemplates),
 		MergedPricingCount: len(bundle.CustomPricing),
 		MergedWindowCount:  len(bundle.ModelWindowOverrides),
-		Message:            "已拉取并合并非敏感偏好配置（保留本机路径、凭据、订阅与会话别名）",
+		PausedQuotaCount:   summary.PausedQuotaCount,
+		Message:            msg,
 	}, nil
 }
 

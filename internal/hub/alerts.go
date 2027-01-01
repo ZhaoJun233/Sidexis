@@ -27,13 +27,44 @@ type quotaAlertState struct {
 	cooldownUntil    time.Time
 }
 
-type sessionAlertState struct {
+type sourceAlertState struct {
 	redlineNotified bool
+	count           int
+	latest          uint64
+	message, name   string
+}
 
+type sessionAlertState struct {
 	errorCooldownUntil time.Time
-	pendingErrorCount  int
-	lastErrorMessage   string
-	lastSessionName    string
+	sequence           uint64
+	sources            map[*sessionRecord]*sourceAlertState
+}
+
+func (s *sessionAlertState) source(part *sessionRecord) *sourceAlertState {
+	if s.sources[part] == nil {
+		s.sources[part] = &sourceAlertState{}
+	}
+	return s.sources[part]
+}
+
+func (s *sessionAlertState) drain() (int, string, string) {
+	var count int
+	var latest uint64
+	var name, msg string
+	for _, p := range s.sources {
+		count += p.count
+		if p.latest > latest {
+			latest, name, msg = p.latest, p.name, p.message
+		}
+		p.count, p.latest, p.name, p.message = 0, 0, "", ""
+	}
+	return count, name, msg
+}
+
+func (e *AlertEvaluator) retire(part *sessionRecord) {
+	if st := e.states[part.id]; st != nil {
+		delete(st.sources, part)
+	}
 }
 
 // AlertEvaluator 负责在 Hub 单写者 goroutine 内执行分级告警去重与冷却判定
@@ -64,7 +95,7 @@ func NewAlertEvaluator() *AlertEvaluator {
 func (e *AlertEvaluator) stateFor(sessionID string) *sessionAlertState {
 	st, ok := e.states[sessionID]
 	if !ok {
-		st = &sessionAlertState{}
+		st = &sessionAlertState{sources: make(map[*sessionRecord]*sourceAlertState)}
 		e.states[sessionID] = st
 	}
 	return st
@@ -76,14 +107,15 @@ func (e *AlertEvaluator) ResetSession(sessionID string) {
 }
 
 // OnCompact 在发生真实压缩边界后重置本轮红线告警周期
-func (e *AlertEvaluator) OnCompact(sessionID string) {
-	st := e.stateFor(sessionID)
+func (e *AlertEvaluator) OnCompact(part *sessionRecord) {
+	st := e.stateFor(part.id).source(part)
 	st.redlineNotified = false
 }
 
 // EvaluateRedline 判定上下文水位红线提醒：单压缩周期仅推 1 次，压缩或回落至 <70% 后重置
-func (e *AlertEvaluator) EvaluateRedline(sessionID, sessionName string, ratio, redThreshold float64, now time.Time) *domain.AlertEvent {
-	st := e.stateFor(sessionID)
+func (e *AlertEvaluator) EvaluateRedline(part *sessionRecord, sessionName string, ratio, redThreshold float64, now time.Time) *domain.AlertEvent {
+	sessionID := part.id
+	st := e.stateFor(sessionID).source(part)
 	resetFloor := e.redlineResetRatio
 	if redThreshold-0.10 < resetFloor {
 		resetFloor = redThreshold - 0.10
@@ -113,21 +145,22 @@ func (e *AlertEvaluator) EvaluateRedline(sessionID, sessionName string, ratio, r
 }
 
 // EvaluateError 判定错误告警：10 秒冷却期内聚合计数，冷却外即时发送并在窗口结束汇总
-func (e *AlertEvaluator) EvaluateError(sessionID, sessionName, message string, now time.Time) *domain.AlertEvent {
+func (e *AlertEvaluator) EvaluateError(part *sessionRecord, sessionName, message string, now time.Time) *domain.AlertEvent {
+	sessionID := part.id
 	st := e.stateFor(sessionID)
-	st.lastSessionName = sessionName
 
 	if !st.errorCooldownUntil.IsZero() && now.Before(st.errorCooldownUntil) {
-		st.pendingErrorCount++
-		st.lastErrorMessage = message
+		p := st.source(part)
+		st.sequence++
+		p.count++
+		p.latest, p.name, p.message = st.sequence, sessionName, message
 		return nil
 	}
 
 	// 冷却窗口已结束，如之前有积压报错先合并，否则直接推送本条报错并开启新冷却窗口
 	st.errorCooldownUntil = now.Add(e.errorCooldown)
-	total := st.pendingErrorCount + 1
-	st.pendingErrorCount = 0
-	st.lastErrorMessage = ""
+	total, _, _ := st.drain()
+	total++
 
 	title := fmt.Sprintf("会话出现异常：%s", sessionName)
 	body := message
@@ -151,17 +184,16 @@ func (e *AlertEvaluator) EvaluateError(sessionID, sessionName, message string, n
 func (e *AlertEvaluator) FlushErrorCooldowns(now time.Time) []domain.AlertEvent {
 	var alerts []domain.AlertEvent
 	for sid, st := range e.states {
-		if st.pendingErrorCount == 0 || st.errorCooldownUntil.IsZero() || now.Before(st.errorCooldownUntil) {
+		if st.errorCooldownUntil.IsZero() || now.Before(st.errorCooldownUntil) {
 			continue
 		}
-		count := st.pendingErrorCount
-		msg := st.lastErrorMessage
-		name := st.lastSessionName
+		count, name, msg := st.drain()
+		if count == 0 {
+			continue
+		}
 		if name == "" {
 			name = sid
 		}
-		st.pendingErrorCount = 0
-		st.lastErrorMessage = ""
 		st.errorCooldownUntil = now.Add(e.errorCooldown)
 
 		alerts = append(alerts, domain.AlertEvent{
@@ -217,7 +249,10 @@ func (e *AlertEvaluator) ResetQuota(quotaID string) {
 
 // EvaluateQuota 判定单条额度/预算规则是否跨越预警（默认 80%）或红线（默认 95%），带周期重置与防抖冷却
 func (e *AlertEvaluator) EvaluateQuota(item domain.QuotaItemView, activeSessionID string, now time.Time) *domain.AlertEvent {
-	if item.ID == "" || (item.Status != "ok" && item.Status != "warn" && item.Status != "critical") || item.ResetAtMs > 0 && item.ResetAtMs <= now.UnixMilli() || item.ExpiresAtMs > 0 && item.ExpiresAtMs <= now.UnixMilli() {
+	if item.ID == "" || item.ProviderKind == "subscription" || item.UnknownCostRequests > 0 || item.ValueState != domain.QuotaValueRatio ||
+		(item.Freshness != domain.QuotaFreshnessFresh && item.Freshness != domain.QuotaFreshnessExpiring) ||
+		item.AttemptState == domain.QuotaAttemptFailed ||
+		item.ResetAtMs > 0 && item.ResetAtMs <= now.UnixMilli() || item.ExpiresAtMs > 0 && item.ExpiresAtMs <= now.UnixMilli() {
 		return nil
 	}
 	warnT := item.WarnThreshold

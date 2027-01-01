@@ -1,5 +1,6 @@
 import type {
   CurrencyCode,
+  ErrorCategory,
   LogEntry,
   LogFilterKind,
   RequestMetricView,
@@ -93,13 +94,14 @@ export function formatTokPerSec(tps: number, approx = false): string {
 
 // 格式化额度重置倒计时
 export function formatResetCountdown(resetAtMs?: number, nowMs = Date.now()): string {
-  if (!resetAtMs || !Number.isFinite(resetAtMs)) {
-    return '';
+  if (!resetAtMs || resetAtMs < 0 || !Number.isFinite(resetAtMs)) {
+    return '重置时间未知';
   }
-  const diffSec = Math.floor((resetAtMs - nowMs) / 1000);
+  const diffSec = Math.ceil((resetAtMs - nowMs) / 1000);
   if (diffSec <= 0) {
-    return '即将重置';
+    return '重置窗口已过 · 待刷新';
   }
+  if (diffSec < 60) return `${diffSec}s 后重置`;
   const days = Math.floor(diffSec / 86400);
   const hours = Math.floor((diffSec % 86400) / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);
@@ -151,8 +153,18 @@ export function redactClientText(text: string): string {
     .replace(/\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|gh[pou]_[A-Za-z0-9]{16,})\b/g, '[REDACTED]');
 }
 
+export const errorCategories = {
+  rate_limit: { label: '限流 / 429', tone: 'amber' },
+  timeout: { label: '超时', tone: 'amber' },
+  network: { label: '网络异常', tone: 'sky' },
+  tool_failure: { label: '工具失败', tone: 'rose' },
+  permission_denied: { label: '权限拒绝', tone: 'rose' },
+  context_limit: { label: '上下文超限', tone: 'violet' },
+  other: { label: '其他', tone: 'muted' },
+} satisfies Record<ErrorCategory, { label: string; tone: string }>;
+
 function escapeCSVCell(val: string | number): string {
-  const s = String(val ?? '');
+  const s = typeof val === 'string' && /^[=+@\t\r-]/.test(val) ? `'${val}` : String(val ?? '');
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -200,7 +212,7 @@ export function buildRequestsCSV(
       clean(r.sessionName || r.sessionId),
       scopeLabel,
       clean(r.model || '未知模型'),
-      clean(r.status || 'ok'),
+      clean(r.status || 'unknown'),
       formatLatencyMs(r.ttftMs, r.ttftApproximate),
       formatLatencyMs(r.totalDurationMs, false),
       formatTokPerSec(r.tokensPerSec, r.tokensPerSecApprox),
@@ -214,7 +226,7 @@ export function buildRequestsCSV(
     }
     lines.push(row.map(escapeCSVCell).join(','));
   }
-  return lines.join('\n');
+  return lines.join('\r\n');
 }
 
 // 格式化毫秒耗时为紧凑极客文案（如 8s / 2m15s）

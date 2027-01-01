@@ -62,11 +62,19 @@ func TestQueryAppliesSessionAliasesAndInvalidatesCache(t *testing.T) {
 		t.Fatalf("期望自定义别名同步覆盖宽查询 SessionName，实际 %+v", res2.Items)
 	}
 
+	if res2.SnapshotGeneration <= res1.SnapshotGeneration || res2.Items[0].SourceKind != domain.SourceCodex || res2.Items[0].SourceID != "codex-1" {
+		t.Fatal(res2)
+	}
+
 	// 隐藏会话后，本地预算核算仍必须按全量真实日志计费
 	cfg.HiddenSessions = map[string]config.HiddenSessionRecord{
 		"sess-q1": {HiddenAtMs: now.UnixMilli(), Name: "重构宽查询面板", Source: "Codex CLI"},
 	}
-	_, totalTokens := svc.ComputeBudgetUsage(context.Background(), cfg, config.BudgetPeriodDaily, config.QuotaScopeGlobal)
+	usage, budgetErr := svc.ComputeBudgetUsage(context.Background(), cfg, config.BudgetPeriodDaily, config.QuotaScopeGlobal)
+	if budgetErr != nil || usage.Truncated {
+		t.Fatal(usage, budgetErr)
+	}
+	totalTokens := usage.TotalTokens
 	if totalTokens != 1500 {
 		t.Fatalf("本地预算必须按全量真实日志计费，不受隐藏影响；期望 1500，实际 %d", totalTokens)
 	}

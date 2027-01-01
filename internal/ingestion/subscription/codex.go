@@ -22,6 +22,8 @@ import (
 	"github.com/ZhaoJun233/sidexis/internal/config"
 )
 
+var clientVersion = "0.2.0"
+
 // 只给独立 stdio 服务传入必要的系统变量，禁止继承密钥、模型端点、用户配置和项目目录。
 func codexCommand(path, dir string) *exec.Cmd {
 	cmd := exec.Command(path, "app-server", "-c", `cli_auth_credentials_store="ephemeral"`, "--listen", "stdio://")
@@ -118,7 +120,7 @@ func (c channelRPC) request(id int, method string, params any, result any) error
 func codexSession(ctx context.Context, out io.Reader, in io.Writer, open func(string) error) (config.LoginResult, error) {
 	var empty config.LoginResult
 	rpc := channelRPC{bufio.NewReaderSize(out, 1<<20), json.NewEncoder(in)}
-	info := map[string]string{"name": "sidexis", "title": "Sidexis", "version": "0.1.0"}
+	info := map[string]string{"name": "sidexis", "title": "Sidexis", "version": clientVersion}
 	if rpc.request(1, "initialize", map[string]any{"clientInfo": info}, &struct{}{}) != nil || rpc.writer.Encode(map[string]string{"method": "initialized"}) != nil {
 		return empty, errors.New("无法初始化 Codex 账户服务，请检查 CLI 版本")
 	}
@@ -189,6 +191,15 @@ func codexSession(ctx context.Context, out io.Reader, in io.Writer, open func(st
 	}
 	for i, key := range slices.Sorted(maps.Keys(buckets)) {
 		b := buckets[key]
+		stableKey := func(role string) string {
+			if len(rates.RateLimitsByLimitID) == 0 {
+				return "single:" + role
+			}
+			if strings.TrimSpace(key) == "" {
+				return ""
+			}
+			return role + ":" + key
+		}
 		name := fmt.Sprintf("池 %d", i+1)
 		if safeName.MatchString(key) {
 			name += " · " + key
@@ -201,7 +212,7 @@ func codexSession(ctx context.Context, out io.Reader, in io.Writer, open func(st
 			if w.WindowDurationMins > 0 && w.WindowDurationMins <= 525600 {
 				label += fmt.Sprintf(" %d 分钟", w.WindowDurationMins)
 			}
-			pool := config.LoginPool{Pool: label, Unit: "percent"}
+			pool := config.LoginPool{StableKey: stableKey([]string{"primary", "secondary"}[j]), Pool: label, Unit: "percent"}
 			if w.UsedPercent != nil && *w.UsedPercent >= 0 && *w.UsedPercent <= 100 {
 				left := 100 - *w.UsedPercent
 				pool.Remaining = &left
@@ -214,7 +225,7 @@ func codexSession(ctx context.Context, out io.Reader, in io.Writer, open func(st
 		}
 		if !b.Credits.Unlimited && b.Credits.Balance != "" {
 			if value, err := strconv.ParseFloat(b.Credits.Balance, 64); err == nil && value >= 0 && value < 1e20 {
-				result.Pools = append(result.Pools, config.LoginPool{Pool: name + " 积分", Unit: "credits", Remaining: &value})
+				result.Pools = append(result.Pools, config.LoginPool{StableKey: stableKey("credits"), Pool: name + " 积分", Unit: "credits", Remaining: &value})
 			}
 		}
 	}

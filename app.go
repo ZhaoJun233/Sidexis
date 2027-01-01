@@ -7,8 +7,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -37,6 +39,7 @@ type windowDriver interface {
 	SetPosition(x, y int)
 	GetPosition() (int, int)
 	SetAlwaysOnTop(top bool)
+	SetAppearance(theme, backdropMode string)
 	Quit()
 }
 
@@ -96,6 +99,18 @@ func (d *wailsWindowDriver) SetAlwaysOnTop(top bool) {
 	}
 }
 
+// SetAppearance 同步 Wails 暗亮主题标志与原生 Win11 实时玻璃材质，避免失焦退灰或亮暗错配
+func (d *wailsWindowDriver) SetAppearance(theme, backdropMode string) {
+	if d.ctx != nil {
+		if theme == config.ThemeLight {
+			wailsruntime.WindowSetLightTheme(d.ctx)
+		} else {
+			wailsruntime.WindowSetDarkTheme(d.ctx)
+		}
+	}
+	win32.ApplyMainWindowAppearance(theme, backdropMode)
+}
+
 func (d *wailsWindowDriver) Quit() {
 	if d.ctx != nil {
 		wailsruntime.Quit(d.ctx)
@@ -104,40 +119,53 @@ func (d *wailsWindowDriver) Quit() {
 
 // App 负责向前端暴露 Wails 绑定方法、编排 5 段式后台流水线并统一管理优雅退出
 type App struct {
-	configMu         sync.Mutex
-	loginCancel      context.CancelFunc
-	loginFn          subscriptionLogin
-	syncBusy         bool
-	syncHTTPClient   *http.Client
-	envLookup        func(string) string
-	protectSecret    func(string) (string, error)
-	unprotectSecret  func(string) (string, error)
-	closing          bool
-	pillDragMu       sync.Mutex
-	rebind           func(string) error
-	setAutoStart     func(bool, string) error
-	mu               sync.Mutex
-	wailsCtx         context.Context
-	runCtx           context.Context
-	runCancel        context.CancelFunc
-	cliMockMode      bool
-	initialSessionID string
-	disableNative    bool
+	configMu           sync.Mutex
+	builtinObserved    atomic.Bool
+	builtinWriteFailed atomic.Bool
+	quitRequested      chan struct{}
+	commitTail         chan struct{}
+	quotaReady         chan struct{}
+	viewGeneration     uint64
+	mockEpoch          atomic.Uint64
+	metrics            metricsState
+	loginCancel        context.CancelFunc
+	loginFn            subscriptionLogin
+	syncBusy           bool
+	syncCancel         context.CancelFunc
+	syncHTTPClient     *http.Client
+	envLookup          func(string) string
+	protectSecret      func(string) (string, error)
+	unprotectSecret    func(string) (string, error)
+	closing            bool
+	pillDragMu         sync.Mutex
+	rebind             func(string) error
+	queryAutoStart     func(string) domain.AutoStartState
+	setAutoStart       func(bool, string) error
+	mu                 sync.Mutex
+	wailsCtx           context.Context
+	runCtx             context.Context
+	runCancel          context.CancelFunc
+	cliMockMode        bool
+	initialSessionID   string
+	disableNative      bool
 
 	cfgPath string
 	cfg     config.Config
 	exePath string
 
-	driver   windowDriver
-	hub      *hub.Hub
-	notifier *notify.Notifier
-	quotaMgr *quota.Manager
-	querySvc *query.Service
-	trayHost *win32.TrayHost
-	alertsCh chan domain.AlertEvent
-	unhideCh chan string
-	rulesCh  chan string
-	wideMode bool
+	driver           windowDriver
+	hub              *hub.Hub
+	notifier         *notify.Notifier
+	quotaMgr         *quota.Manager
+	querySvc         *query.Service
+	trayHost         *win32.TrayHost
+	alertsCh         chan domain.AlertEvent
+	unhideCh         chan string
+	rulesCh          chan string
+	wideMode         bool
+	layoutGeneration uint64
+	layoutTail       chan struct{}
+	layoutStop       chan struct{}
 
 	// 本机静默自动探测只读缓存（始终保留未脱敏真实路径，供按 CandidateID 安全导入）
 	discoveryOpts   discovery.ScanOptions
@@ -155,6 +183,8 @@ type App struct {
 }
 
 type runningAgentHandle struct {
+	instance   uint64
+	done       chan struct{}
 	spec       domain.AgentSourceConfig
 	sourceName string
 	cancel     context.CancelFunc
@@ -200,7 +230,17 @@ func (a *App) startup(ctx context.Context) {
 			}
 		}
 	}
+	if !a.disableNative || a.queryAutoStart != nil {
+		queryStart := a.queryAutoStart
+		if queryStart == nil {
+			queryStart = win32.QueryAutoStart
+		}
+		cfg.AutoStartState = queryStart(a.exePath)
+		cfg.AutoStart = cfg.AutoStartState == domain.AutoStartOwned
+	}
+	cfg.SourceRevision = 1
 	a.cfg = cfg
+	a.builtinObserved.Store(cfg.BuiltinHistorySeen)
 
 	// 启动分级告警通道、非阻塞续聊复活回写通道与单所有权 State Hub
 	a.alertsCh = make(chan domain.AlertEvent, 64)
@@ -208,10 +248,21 @@ func (a *App) startup(ctx context.Context) {
 	a.rulesCh = make(chan string, 1)
 	unhideCh := a.unhideCh
 	rulesCh := a.rulesCh
+	builtinObserved := make(chan struct{}, 1)
+	roots := &registry.HistoryRoots{OnBuiltinObserved: func() {
+		if a.builtinObserved.Swap(true) && !a.builtinWriteFailed.Load() {
+			return
+		}
+		select {
+		case builtinObserved <- struct{}{}:
+		default:
+		}
+	}}
 	a.hub = hub.New(hub.Options{
-		InitialConfig: cfg,
-		OnSnapshot:    a.emitSnapshot,
-		AlertsOut:     a.alertsCh,
+		OnSourceObserved: roots.Observe,
+		InitialConfig:    cfg,
+		OnSnapshot:       a.emitSnapshot,
+		AlertsOut:        a.alertsCh,
 		OnSessionUnhidden: func(sid string) {
 			select {
 			case unhideCh <- sid:
@@ -253,7 +304,7 @@ func (a *App) startup(ctx context.Context) {
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-		a.runUnhidePersistLoop(runCtx, unhideCh)
+		a.runUnhidePersistLoop(runCtx, unhideCh, builtinObserved)
 	}()
 
 	// 2. 启动 Windows 托盘与全局热键宿主（非测试环境）
@@ -314,21 +365,49 @@ func (a *App) startup(ctx context.Context) {
 		a.notifier.Run(runCtx, a.alertsCh)
 	}()
 
-	// 3.5 初始化无数据库跨会话查询服务与只读额度轮询器（默认 5 分钟低频轮询）
+	// 3.5 初始化跨会话查询和只读额度调度。
 	a.mu.Lock()
 	hRef := a.hub
 	a.querySvc = query.NewService(query.Options{
-		LiveProvider: hRef.GetAllSessionRequests,
+		HistoryRoots: roots,
+		LiveProvider: func(ctx context.Context, session string) []domain.RequestMetricView {
+			rows := hRef.GetAllSessionRequests(ctx, session)
+			// 只在 Hub 返回后读取运行句柄，旧实例不能凭相同目录重新取得归属。
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return slices.DeleteFunc(rows, func(row domain.RequestMetricView) bool {
+				return row.SourceInstanceID != 0 && a.runningAgents[row.SourceID].instance != row.SourceInstanceID
+			})
+		},
+		MockEpoch: a.mockEpoch.Load,
 	})
+	a.initMetrics()
+	a.querySvc.SwitchSources(cfg.SourceRevision, nil)
 	a.quotaMgr = quota.NewManager(cfg, quota.Options{
 		Decrypt:     win32.UnprotectString,
 		BudgetUsage: a.querySvc.ComputeBudgetUsage,
-		OnUpdate: func(items []domain.QuotaItemView) {
-			hRef.SetExternalQuotas(runCtx, items)
-		},
 	})
 	qMgr := a.quotaMgr
+	qMgr.SetBatchCallback(func(batch domain.QuotaBatch) {
+		a.mu.Lock()
+		ready, revision := a.quotaReady, a.cfg.QuotaRevision
+		a.mu.Unlock()
+		if batch.Revision != int64(revision) {
+			return
+		}
+		if ready != nil {
+			select {
+			case <-ready:
+			case <-runCtx.Done():
+				return
+			}
+		}
+		hRef.SetExternalQuotaBatch(batch)
+	})
 	a.mu.Unlock()
+	a.configMu.Lock()
+	a.applyConfigCommitted(cfg, cfg, config.Patch{})
+	a.configMu.Unlock()
 
 	a.wg.Add(1)
 	go func() {
@@ -358,8 +437,9 @@ func (a *App) startup(ctx context.Context) {
 		a.startMockAdapter()
 	}
 
-	// 6. 恢复上次停靠位置、展开/胶囊形态与置顶状态
+	// 6. 恢复上次停靠位置、展开/胶囊形态、置顶状态与原生玻璃材质
 	a.applyWindowLayout()
+	a.applyWindowAppearance()
 
 	if nativeEnabled {
 		a.wg.Add(1)
@@ -372,11 +452,18 @@ func (a *App) startup(ctx context.Context) {
 }
 
 // shutdown 在应用退出时取消根上下文，按序回收 Watcher、Hub、Notifier、热键与托盘句柄
-func (a *App) shutdown(_ context.Context) {
+func (a *App) shutdown(ctx context.Context) {
 	a.shutdownOnce.Do(func() {
+		log.Printf("退出：进入 shutdown %s", time.Now().Format(time.RFC3339Nano))
 		a.mu.Lock()
-		a.closing = true
-		cancel := a.runCancel
+		if a.quitRequested != nil {
+			close(a.quitRequested)
+		}
+		a.mu.Unlock()
+		a.stopLayouts()
+		a.configMu.Lock()
+		a.mu.Lock()
+		cfg := a.cfg.Clone()
 		agents := a.runningAgents
 		a.runningAgents = nil
 		mockCancel := a.mockCancel
@@ -393,13 +480,40 @@ func (a *App) shutdown(_ context.Context) {
 				h.cancel()
 			}
 		}
-		if cancel != nil {
-			cancel()
+		a.applyConfigCommitted(cfg, cfg, config.Patch{})
+		tail := a.commitTail
+		a.configMu.Unlock()
+		if tail != nil {
+			select {
+			case <-tail:
+			case <-time.After(2 * time.Second):
+				log.Print("等待配置联动收尾超时")
+			}
 		}
 		if trayHost != nil {
 			trayHost.Close()
 		}
 		a.wg.Wait()
+		// 最后一条接入事件也可能在取消后才被 Hub 消费。收齐生产者后只补写一次。
+		a.mu.Lock()
+		pending := a.builtinObserved.Load() && !a.cfg.BuiltinHistorySeen
+		a.mu.Unlock()
+		if pending {
+			flush, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if flush.Err() == nil {
+					a.persistBuiltinHistory()
+				}
+			}()
+			select {
+			case <-done:
+			case <-flush.Done():
+				log.Print("退出：等待内置来源接入标记落盘超时")
+			}
+		}
 	})
 }
 
@@ -432,11 +546,20 @@ func (a *App) GetSnapshot() domain.AppSnapshot {
 	a.mu.Lock()
 	h := a.hub
 	ctx := a.runCtx
+	generation := a.viewGeneration
 	a.mu.Unlock()
 	if h == nil || ctx == nil {
 		return domain.AppSnapshot{}
 	}
-	return h.GetSnapshot(ctx)
+	snap := h.GetSnapshot(ctx)
+	a.mu.Lock()
+	private := a.cfg.PrivacyMode || generation != a.viewGeneration
+	a.mu.Unlock()
+	if private && !snap.Config.PrivacyMode {
+		snap.Config.PrivacyMode = true
+		return domain.RedactSnapshot(snap)
+	}
+	return snap
 }
 
 // SelectSession 手动切换聚焦会话并自动进入 Pin 锁定
@@ -569,38 +692,44 @@ func (a *App) HideToTray() {
 
 // ToggleWideMode 在 320px 紧凑侧边栏与 ~560px 宽查询视图之间切换（停靠右侧向左展开，停靠左侧向右展开）
 func (a *App) ToggleWideMode() bool {
-	a.mu.Lock()
-	next := !a.wideMode
-	a.mu.Unlock()
-	return a.SetWideMode(next)
+	return a.changeWideMode(nil)
 }
 
 // SetWideMode 显式设置单窗体宽查询视图展开状态，自动完成贴边方向展开与边界钳制
 func (a *App) SetWideMode(wide bool) bool {
-	a.mu.Lock()
-	if a.cfg.Collapsed {
-		wide = false
-	}
-	a.wideMode = wide
-	h := a.hub
-	ctx := a.runCtx
-	a.mu.Unlock()
+	return a.changeWideMode(&wide)
+}
 
-	if h != nil && ctx != nil {
-		h.SetWideMode(ctx, wide)
+func (a *App) changeWideMode(target *bool) bool {
+	a.mu.Lock()
+	if a.closing {
+		wide := a.wideMode
+		a.mu.Unlock()
+		return wide
 	}
-	a.applyWindowLayout()
-	return wide
+	wide := !a.wideMode
+	if target != nil {
+		wide = *target
+	}
+	a.wideMode = wide && !a.cfg.Collapsed
+	a.layoutGeneration++
+	generation := a.layoutGeneration
+	a.mu.Unlock()
+	a.commitLayout(generation)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.wideMode
 }
 
 // RefreshQuotas 手动立即刷新全部已配置的只读 HTTP 额度与本地预算规则
-func (a *App) RefreshQuotas() {
+func (a *App) RefreshQuotas() string {
 	a.mu.Lock()
 	qMgr := a.quotaMgr
 	a.mu.Unlock()
 	if qMgr != nil {
-		qMgr.RefreshNow()
+		return qMgr.RefreshWithFeedback()
 	}
+	return "额度刷新尚未就绪"
 }
 
 // QueryRequests 执行无数据库跨会话只读查询（timeRange: "current" | "today" | "7d"）
@@ -610,16 +739,46 @@ func (a *App) QueryRequests(timeRange string, forceRefresh bool) (domain.QueryRe
 	h := a.hub
 	ctx := a.runCtx
 	cfg := a.cfg.Clone()
+	cfg.MockMode = a.mockRunning || cfg.MockMode
+	generation := a.viewGeneration
+	timeRange = strings.ToLower(strings.TrimSpace(timeRange))
+	if timeRange != "today" && timeRange != "7d" {
+		timeRange = "current"
+	}
+	serial := a.metrics.beginQuery(timeRange)
 	a.mu.Unlock()
 
 	if svc == nil || ctx == nil {
 		return domain.QueryResult{Range: timeRange, Items: []domain.RequestMetricView{}}, nil
 	}
-	activeID := ""
+	var snap domain.AppSnapshot
 	if h != nil {
-		activeID = h.GetSnapshot(ctx).ActiveSessionID
+		snap = h.GetSnapshot(ctx)
 	}
-	return svc.Query(ctx, cfg, timeRange, activeID, forceRefresh)
+	result, err := svc.Query(ctx, cfg, timeRange, snap.ActiveSessionID, forceRefresh)
+	if h != nil && h.GetSnapshot(ctx).ViewGeneration != snap.ViewGeneration {
+		return domain.QueryResult{}, errMetricsStale
+	}
+	a.mu.Lock()
+	changed, private := generation != a.viewGeneration, a.cfg.PrivacyMode
+	if !changed && err == nil && !private {
+		changed = !a.metrics.remember(timeRange, serial, snap.ViewGeneration, &result)
+	}
+	a.mu.Unlock()
+	if changed {
+		return domain.QueryResult{}, errors.New("视图已切换，请重新查询")
+	}
+	if private {
+		if err != nil {
+			return domain.QueryResult{}, errors.New("查询失败")
+		}
+		// 查询服务已按本次配置完成白名单投影，不能再次用脱敏后的序号派生行键。
+		if cfg.PrivacyMode {
+			return result, nil
+		}
+		return domain.RedactQueryResult(result), nil
+	}
+	return result, err
 }
 
 // OpenPathInExplorer 在 Windows 资源管理器中安全定位原日志文件或项目目录
@@ -642,11 +801,12 @@ func (a *App) ScanLocalAgents() ([]domain.DiscoveredAgentView, error) {
 	a.mu.Lock()
 	runCtx := a.runCtx
 	privacy := a.cfg.PrivacyMode
+	generation := a.viewGeneration
 	a.mu.Unlock()
 
 	raw := a.refreshDiscoveryCache(runCtx)
 	a.mu.Lock()
-	privacy = privacy || a.cfg.PrivacyMode
+	privacy = privacy || a.cfg.PrivacyMode || generation != a.viewGeneration
 	a.mu.Unlock()
 	if privacy {
 		return domain.RedactDiscoveredAgents(raw), nil
@@ -672,7 +832,9 @@ func (a *App) ImportDiscoveredAgents(candidateIDs []string) (domain.ConfigSummar
 	runCtx := a.runCtx
 	a.mu.Unlock()
 	if !hasCache {
+		a.configMu.Unlock()
 		a.refreshDiscoveryCache(runCtx)
+		a.configMu.Lock()
 	}
 
 	a.mu.Lock()
@@ -736,12 +898,7 @@ func (a *App) ImportDiscoveredAgents(candidateIDs []string) (domain.ConfigSummar
 		return cfg, nil
 	}
 
-	cfg, err := a.updateConfigLocked(config.Patch{Agents: &nextAgents})
-	if err != nil {
-		return cfg, err
-	}
-	a.refreshDiscoveryCache(runCtx)
-	return cfg, nil
+	return a.updateConfigLocked(config.Patch{Agents: &nextAgents})
 }
 
 // SetAgentEnabled 按 Agent ID 切换启用/暂停状态（不信任前端传回路径，避免隐私脱敏占位符回写）
@@ -759,7 +916,6 @@ func (a *App) SetAgentEnabled(agentID string, enabled bool) (domain.ConfigSummar
 	a.mu.Lock()
 	nextAgents := make([]domain.AgentSourceConfig, len(a.cfg.Agents))
 	copy(nextAgents, a.cfg.Agents)
-	runCtx := a.runCtx
 	a.mu.Unlock()
 
 	found := false
@@ -777,12 +933,7 @@ func (a *App) SetAgentEnabled(agentID string, enabled bool) (domain.ConfigSummar
 		return cfg, fmt.Errorf("未找到指定 Agent: %s", targetID)
 	}
 
-	cfg, err := a.updateConfigLocked(config.Patch{Agents: &nextAgents})
-	if err != nil {
-		return cfg, err
-	}
-	a.refreshDiscoveryCache(runCtx)
-	return cfg, nil
+	return a.updateConfigLocked(config.Patch{Agents: &nextAgents})
 }
 
 // RemoveAgent 按 Agent ID 移除已接入数据源并清理其运行中适配器与会话视图
@@ -807,7 +958,6 @@ func (a *App) RemoveAgent(agentID string) (domain.ConfigSummary, error) {
 		}
 		nextAgents = append(nextAgents, ag)
 	}
-	runCtx := a.runCtx
 	a.mu.Unlock()
 
 	if !found {
@@ -817,18 +967,11 @@ func (a *App) RemoveAgent(agentID string) (domain.ConfigSummary, error) {
 		return cfg, fmt.Errorf("未找到指定 Agent: %s", targetID)
 	}
 
-	cfg, err := a.updateConfigLocked(config.Patch{Agents: &nextAgents})
-	if err != nil {
-		return cfg, err
-	}
-	a.refreshDiscoveryCache(runCtx)
-	return cfg, nil
+	return a.updateConfigLocked(config.Patch{Agents: &nextAgents})
 }
 
 // RenameSession 为会话设置或清除自定义显示名（Mock 会话仅写 Hub 内存，真实会话原子落盘 config.json）
 func (a *App) RenameSession(sessionID string, customName string) error {
-	a.configMu.Lock()
-	defer a.configMu.Unlock()
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return fmt.Errorf("sessionID 不能为空")
@@ -839,16 +982,24 @@ func (a *App) RenameSession(sessionID string, customName string) error {
 	runCtx := a.runCtx
 	a.mu.Unlock()
 
-	source := ""
+	isMock := false
 	if h != nil && runCtx != nil {
-		source, _, _ = h.GetSessionInfo(runCtx, sid)
+		_, _, _, isMock = h.GetSessionIdentity(runCtx, sid)
 	}
 	normalized := config.NormalizeSessionAlias(customName)
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	a.mu.Lock()
+	private := a.cfg.PrivacyMode
+	a.mu.Unlock()
+	if private || strings.HasPrefix(normalized, "会话 · ") {
+		return errors.New("隐私模式或占位名称不可用于重命名")
+	}
 
 	// Mock 隔离：绝不把 Mock 演示会话的自定义名称写盘污染真实配置
-	if source == "mock" {
+	if isMock {
 		if h != nil && runCtx != nil {
-			h.SetMockSessionAlias(runCtx, sid, normalized)
+			a.afterCommit(func() { h.SetMockSessionAlias(runCtx, sid, normalized) })
 		}
 		return nil
 	}
@@ -868,7 +1019,7 @@ func (a *App) RenameSession(sessionID string, customName string) error {
 	a.mu.Unlock()
 
 	if cfgPath != "" {
-		if err := config.Save(cfgPath, next); err != nil {
+		if err := a.saveConfig(cfgPath, &next); err != nil {
 			return err
 		}
 	}
@@ -878,15 +1029,13 @@ func (a *App) RenameSession(sessionID string, customName string) error {
 	a.mu.Unlock()
 
 	if h != nil && runCtx != nil {
-		h.UpdateConfig(runCtx, next)
+		a.afterCommit(func() { h.UpdateConfig(runCtx, next) })
 	}
 	return nil
 }
 
 // HideSession 纯只读地从实时列表隐藏指定会话（绝不删除原日志文件；Mock 会话仅记 Hub 内存）
 func (a *App) HideSession(sessionID string) error {
-	a.configMu.Lock()
-	defer a.configMu.Unlock()
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return fmt.Errorf("sessionID 不能为空")
@@ -899,8 +1048,9 @@ func (a *App) HideSession(sessionID string) error {
 
 	source := ""
 	displayName := ""
+	isMock := false
 	if h != nil && runCtx != nil {
-		source, displayName, _ = h.GetSessionInfo(runCtx, sid)
+		source, displayName, _, isMock = h.GetSessionIdentity(runCtx, sid)
 	}
 	rec := config.HiddenSessionRecord{
 		HiddenAtMs: time.Now().UnixMilli(),
@@ -909,13 +1059,15 @@ func (a *App) HideSession(sessionID string) error {
 	}
 
 	// Mock 隔离：仅记 Hub 内存，不落盘 config.json
-	if source == "mock" {
+	if isMock {
 		if h != nil && runCtx != nil {
 			h.HideSession(runCtx, sid, rec, true)
 		}
 		return nil
 	}
 
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
 	a.mu.Lock()
 	next := a.cfg.Clone()
 	if next.HiddenSessions == nil {
@@ -927,7 +1079,7 @@ func (a *App) HideSession(sessionID string) error {
 	a.mu.Unlock()
 
 	if cfgPath != "" {
-		if err := config.Save(cfgPath, next); err != nil {
+		if err := a.saveConfig(cfgPath, &next); err != nil {
 			return err
 		}
 	}
@@ -937,8 +1089,7 @@ func (a *App) HideSession(sessionID string) error {
 	a.mu.Unlock()
 
 	if h != nil && runCtx != nil {
-		h.HideSession(runCtx, sid, rec, false)
-		h.UpdateConfig(runCtx, next)
+		a.afterCommit(func() { h.HideSession(runCtx, sid, rec, false); h.UpdateConfig(runCtx, next) })
 	}
 	return nil
 }
@@ -965,7 +1116,7 @@ func (a *App) RestoreHiddenSession(sessionID string) error {
 	a.mu.Unlock()
 
 	if existedInCfg && cfgPath != "" {
-		if err := config.Save(cfgPath, next); err != nil {
+		if err := a.saveConfig(cfgPath, &next); err != nil {
 			return err
 		}
 	}
@@ -977,10 +1128,12 @@ func (a *App) RestoreHiddenSession(sessionID string) error {
 	}
 
 	if h != nil && runCtx != nil {
-		h.RestoreHiddenSession(runCtx, sid)
-		if existedInCfg {
-			h.UpdateConfig(runCtx, next)
-		}
+		a.afterCommit(func() {
+			h.RestoreHiddenSession(runCtx, sid)
+			if existedInCfg {
+				h.UpdateConfig(runCtx, next)
+			}
+		})
 	}
 	return nil
 }
@@ -1002,7 +1155,7 @@ func (a *App) RestoreAllHiddenSessions() error {
 	a.mu.Unlock()
 
 	if hadRealHidden && cfgPath != "" {
-		if err := config.Save(cfgPath, next); err != nil {
+		if err := a.saveConfig(cfgPath, &next); err != nil {
 			return err
 		}
 	}
@@ -1014,10 +1167,12 @@ func (a *App) RestoreAllHiddenSessions() error {
 	}
 
 	if h != nil && runCtx != nil {
-		h.RestoreAllHiddenSessions(runCtx)
-		if hadRealHidden {
-			h.UpdateConfig(runCtx, next)
-		}
+		a.afterCommit(func() {
+			h.RestoreAllHiddenSessions(runCtx)
+			if hadRealHidden {
+				h.UpdateConfig(runCtx, next)
+			}
+		})
 	}
 	return nil
 }
@@ -1051,6 +1206,10 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 	}
 
 	a.mu.Lock()
+	if a.closing {
+		a.mu.Unlock()
+		return domain.ConfigSummary{}, errors.New("应用正在退出")
+	}
 	prevPrivacy := a.cfg.PrivacyMode
 	a.mu.Unlock()
 	if err := a.prepareWebDAVSyncPatch(&patch, prevPrivacy); err != nil {
@@ -1069,7 +1228,10 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 			return domain.ConfigSummary{}, err
 		}
 	}
-	refreshRules := patch.QuotaChange != nil || patch.QuotaRules != nil || patch.QuotaPollIntervalSec != nil || patch.CustomPricing != nil || patch.Agents != nil
+	refreshRules := next.PrivacyMode != prev.PrivacyMode || next.QuotaAutoPollEnabled != prev.QuotaAutoPollEnabled || next.ClaudeDir != prev.ClaudeDir || patch.QuotaChange != nil || patch.QuotaRules != nil || patch.QuotaPollIntervalSec != nil || patch.CustomPricing != nil || patch.Agents != nil
+	if next.ClaudeDir != prev.ClaudeDir || patch.Agents != nil {
+		next.SourceRevision++
+	}
 	if refreshRules {
 		next.QuotaRevision++
 	}
@@ -1077,9 +1239,6 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 	nativeEnabled := !a.disableNative
 	exePath := a.exePath
 	cfgPath := a.cfgPath
-	h := a.hub
-	qMgr := a.quotaMgr
-	runCtx := a.runCtx
 	a.mu.Unlock()
 
 	rebind := a.rebind
@@ -1113,80 +1272,146 @@ func (a *App) updateConfigLocked(patch config.Patch) (domain.ConfigSummary, erro
 			undo = append(undo, func() error { return rebind(prev.Hotkey) })
 		}
 	}
-	if patch.AutoStart != nil && nativeEnabled && next.AutoStart != prev.AutoStart {
+	if patch.AutoStart != nil && prev.AutoStartState.ReadOnly() {
+		return rollback(errors.New("启动项被其他程序占用或无法读取，请检查后重启"))
+	}
+	if patch.AutoStart != nil && (nativeEnabled || a.setAutoStart != nil) && next.AutoStart != prev.AutoStart {
+		next.AutoStartState = domain.AutoStartAbsent
+		if next.AutoStart {
+			next.AutoStartState = domain.AutoStartOwned
+		}
 		undo = append(undo, func() error { return autostart(prev.AutoStart, exePath) })
 		if err := autostart(next.AutoStart, exePath); err != nil {
 			return rollback(fmt.Errorf("更新开机自启设置失败: %w", err))
 		}
 	}
 	if cfgPath != "" {
-		if err := config.Save(cfgPath, next); err != nil {
+		if err := a.saveConfig(cfgPath, &next); err != nil {
 			return rollback(err)
 		}
 	}
+	a.applyConfigCommitted(prev, next, patch)
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cfg.BridgeSummary(), nil
+}
+
+// 按落盘顺序联动，等待 Hub 时释放配置锁。
+func (a *App) afterCommit(apply func()) {
+	prior, done := a.commitTail, make(chan struct{})
+	a.commitTail = done
+	a.configMu.Unlock()
+	defer a.configMu.Lock()
+	defer close(done)
+	if prior != nil {
+		<-prior
+	}
+	apply()
+}
+
+func (a *App) applyConfigCommitted(prev, next config.Config, patch config.Patch) {
+	a.mu.Lock()
+	if a.closing {
+		cancel := a.runCancel
+		a.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	h, runCtx, trayHost := a.hub, a.runCtx, a.trayHost
+	if prev.PrivacyMode != next.PrivacyMode || prev.HideCost != next.HideCost || prev.QuotaRevision != next.QuotaRevision || prev.MockMode != next.MockMode {
+		a.viewGeneration++
+		a.metrics.invalidate()
+	}
+	var sourcesReady chan struct{}
+	if next.SourceRevision != prev.SourceRevision && a.querySvc != nil {
+		sourcesReady = make(chan struct{})
+		a.querySvc.SwitchSources(next.SourceRevision, sourcesReady)
+	}
 	a.cfg = next.Clone()
-	resetWide := false
+	var ready chan struct{}
+	if a.quotaMgr != nil && prev.QuotaRevision != next.QuotaRevision {
+		ready = make(chan struct{})
+		a.quotaReady = ready
+		a.quotaMgr.UpdateConfig(next)
+	}
+	if trayHost != nil {
+		trayHost.UpdateState(a.buildTrayState(next))
+	}
+	if next.PrivacyMode && a.syncCancel != nil {
+		a.syncCancel()
+	}
+	if next.PrivacyMode && !prev.PrivacyMode && a.notifier != nil {
+		a.notifier.DiscardPending(a.alertsCh)
+	}
+	layoutChanged := next.Collapsed != prev.Collapsed || next.DockEdge != prev.DockEdge || patch.DockEdge != nil || patch.VerticalOffset != nil
+	if layoutChanged {
+		a.layoutGeneration++
+	}
 	if a.loginCancel != nil && (next.PrivacyMode || patch.SubscriptionChange != nil && patch.SubscriptionChange.Remove) {
 		a.loginCancel()
 	}
 	if next.Collapsed && a.wideMode {
 		a.wideMode = false
-		resetWide = true
 	}
 	a.mu.Unlock()
 
-	// 4. 通知 State Hub 刷新视图与告警阈值
-	if h != nil && runCtx != nil {
-		if resetWide {
-			h.SetWideMode(runCtx, false)
+	a.afterCommit(func() {
+		if sourcesReady != nil {
+			a.stopChangedAgents(next.Agents)
 		}
-		h.UpdateConfig(runCtx, next)
-	}
-
-	// 4.5 若修改了额度规则、轮询间隔、自定义单价或 Agent 列表，热更新只读额度管理器
-	if qMgr != nil && refreshRules {
-		qMgr.UpdateConfig(next)
-	}
-
-	// 5. 若修改了 Agent 列表或 Claude 日志根目录，热协调所有 Agent 适配器启停并刷新自动发现角标
-	if patch.Agents != nil || next.ClaudeDir != prev.ClaudeDir {
-		a.syncAgentAdapters(next.Agents)
-		if runCtx != nil {
-			a.refreshDiscoveryCache(runCtx)
+		// 4. 通知 State Hub 刷新视图与告警阈值
+		if h != nil && runCtx != nil {
+			h.UpdateConfig(runCtx, next)
 		}
-	}
 
-	// 6. 同步 Mock 回放器启停
-	if patch.MockMode != nil {
-		if next.MockMode {
-			a.startMockAdapter()
-		} else {
-			a.stopMockAdapter()
+		if sourcesReady != nil {
+			close(sourcesReady)
 		}
-	}
-
-	// 7. 同步窗口贴边布局、置顶与托盘菜单状态
-	if next.Collapsed != prev.Collapsed || patch.DockEdge != nil || patch.VerticalOffset != nil {
-		a.applyWindowLayout()
-	} else if next.AlwaysOnTop != prev.AlwaysOnTop {
-		a.mu.Lock()
-		drv := a.driver
-		a.mu.Unlock()
-		if drv != nil {
-			drv.SetAlwaysOnTop(next.AlwaysOnTop)
+		if ready != nil {
+			close(ready)
 		}
-	}
 
-	if trayHost != nil {
-		trayHost.UpdateState(a.buildTrayState(next))
-	}
+		// 5. 若修改了 Agent 列表或 Claude 日志根目录，热协调所有 Agent 适配器启停并刷新自动发现角标
+		if patch.Agents != nil || next.ClaudeDir != prev.ClaudeDir {
+			a.syncAgentAdapters(next.Agents)
+			if runCtx != nil {
+				a.refreshDiscoveryCache(runCtx)
+			}
+		}
 
-	return next.BridgeSummary(), nil
+		// 6. 同步 Mock 回放器启停
+		if patch.MockMode != nil {
+			if next.MockMode {
+				a.startMockAdapter()
+			} else {
+				a.stopMockAdapter()
+			}
+		}
+
+		// 7. 同步窗口贴边布局、置顶、原生玻璃材质与托盘菜单状态
+		if layoutChanged {
+			a.applyWindowLayout()
+		} else if next.AlwaysOnTop != prev.AlwaysOnTop {
+			a.mu.Lock()
+			generation := a.layoutGeneration
+			a.mu.Unlock()
+			a.withLayout(generation, func() { a.applyTop(generation) })
+		}
+		if next.Theme != prev.Theme || next.BackdropMode != prev.BackdropMode || next.Collapsed != prev.Collapsed {
+			a.applyWindowAppearance()
+		}
+
+	})
 }
 
 func (a *App) emitSnapshot(snap domain.AppSnapshot) {
 	a.mu.Lock()
+	if snap.Config.PrivacyMode != a.cfg.PrivacyMode || a.closing {
+		a.mu.Unlock()
+		return
+	}
 	drv := a.driver
 	a.mu.Unlock()
 	if drv != nil {
@@ -1205,13 +1430,18 @@ func (a *App) buildTrayState(cfg config.Config) win32.TrayState {
 	if cfg.DND {
 		tip = "Sidexis（勿扰静音）"
 	}
+	if a.builtinWriteFailed.Load() {
+		tip = "Sidexis：接入标记未保存，请检查配置写入权限"
+	}
 	return win32.TrayState{
-		NoticeStyle: win32.NoticeStyle{Light: cfg.Theme == config.ThemeLight, Backdrop: cfg.BackdropMode},
-		Collapsed:   cfg.Collapsed,
-		AlwaysOnTop: cfg.AlwaysOnTop,
-		DND:         cfg.DND,
-		AutoStart:   cfg.AutoStart,
-		Tooltip:     tip,
+		NoticeStyle:       win32.NoticeStyle{Light: cfg.Theme == config.ThemeLight, Backdrop: cfg.BackdropMode},
+		Collapsed:         cfg.Collapsed,
+		AlwaysOnTop:       cfg.AlwaysOnTop,
+		Private:           cfg.PrivacyMode,
+		DND:               cfg.DND,
+		AutoStartReadOnly: cfg.AutoStartState.ReadOnly(),
+		AutoStart:         cfg.AutoStart,
+		Tooltip:           tip,
 	}
 }
 
@@ -1241,8 +1471,11 @@ func (a *App) showAndFocus(forceExpand bool) {
 	a.mu.Lock()
 	drv := a.driver
 	collapsed := a.cfg.Collapsed
-	top := a.cfg.AlwaysOnTop
+	closing := a.closing
 	a.mu.Unlock()
+	if closing {
+		return
+	}
 
 	if forceExpand && collapsed {
 		val := false
@@ -1251,21 +1484,132 @@ func (a *App) showAndFocus(forceExpand bool) {
 	if drv != nil {
 		drv.Unminimise()
 		drv.Show()
-		drv.SetAlwaysOnTop(top)
+		a.mu.Lock()
+		generation := a.layoutGeneration
+		a.mu.Unlock()
+		a.withLayout(generation, func() { a.applyTop(generation) })
+		a.applyWindowAppearance()
+	}
+}
+
+func (a *App) applyWindowAppearance() {
+	a.mu.Lock()
+	drv := a.driver
+	theme := a.cfg.Theme
+	backdrop := a.cfg.BackdropMode
+	closing := a.closing
+	a.mu.Unlock()
+	if drv != nil && !closing {
+		drv.SetAppearance(theme, backdrop)
 	}
 }
 
 func (a *App) requestQuit() {
 	a.mu.Lock()
-	drv := a.driver
+	if a.quitRequested != nil {
+		a.mu.Unlock()
+		return
+	}
+	confirmed := make(chan struct{})
+	a.quitRequested = confirmed
+	drv, ctx, disabled := a.driver, a.runCtx, a.disableNative
 	a.mu.Unlock()
-	if drv != nil {
+	log.Printf("退出：收到托盘命令 %s", time.Now().Format(time.RFC3339Nano))
+	a.stopLayouts()
+	log.Printf("退出：布局收尾完成 %s", time.Now().Format(time.RFC3339Nano))
+	if drv == nil {
+		return
+	}
+	if disabled || ctx == nil {
 		drv.Quit()
+		return
+	}
+	if !finishQuit(ctx, confirmed, win32.MainMoving, drv.Quit, 3*time.Second) {
+		a.mu.Lock()
+		a.quitRequested = nil
+		a.mu.Unlock()
+	}
+}
+
+// 在消息线程退出前停止接单；原生调用不可中断，只有限期等待已进入的调用。
+func (a *App) stopLayouts() {
+	a.mu.Lock()
+	if a.closing {
+		a.mu.Unlock()
+		return
+	}
+	a.closing = true
+	if a.layoutStop != nil {
+		close(a.layoutStop)
+	}
+	tail := a.layoutTail
+	a.mu.Unlock()
+	if tail != nil {
+		select {
+		case <-tail:
+		case <-time.After(time.Second):
+			log.Print("等待窗口布局收尾超时")
+		}
+	}
+}
+
+// 仅串行化实际写入，等待中的旧代次可直接退出。
+func (a *App) withLayout(generation uint64, write func()) {
+	for {
+		a.mu.Lock()
+		if a.closing || generation != a.layoutGeneration {
+			a.mu.Unlock()
+			return
+		}
+		if a.layoutStop == nil {
+			a.layoutStop = make(chan struct{})
+		}
+		prior, stop := a.layoutTail, a.layoutStop
+		if prior == nil {
+			done := make(chan struct{})
+			a.layoutTail = done
+			a.mu.Unlock()
+			defer func() { a.mu.Lock(); a.layoutTail = nil; close(done); a.mu.Unlock() }()
+			write()
+			return
+		}
+		a.mu.Unlock()
+		select {
+		case <-prior:
+		case <-stop:
+			return
+		}
+	}
+}
+
+func (a *App) layoutCurrent(generation uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.closing && generation == a.layoutGeneration
+}
+func (a *App) applyTop(generation uint64) {
+	a.mu.Lock()
+	drv, top := a.driver, a.cfg.AlwaysOnTop
+	a.mu.Unlock()
+	if drv != nil && a.layoutCurrent(generation) {
+		drv.SetAlwaysOnTop(top)
 	}
 }
 
 func (a *App) applyWindowLayout() {
 	a.mu.Lock()
+	generation := a.layoutGeneration
+	a.mu.Unlock()
+	a.commitLayout(generation)
+}
+
+func (a *App) commitLayout(generation uint64) {
+	a.mu.Lock()
+	if a.closing || generation != a.layoutGeneration {
+		a.mu.Unlock()
+		return
+	}
+	h, ctx := a.hub, a.runCtx
 	drv := a.driver
 	cfg := a.cfg.Clone()
 	wide := a.wideMode
@@ -1300,20 +1644,60 @@ func (a *App) applyWindowLayout() {
 	if pos := cfg.Placement; pos != nil {
 		rect.Restore(work, pos.X, pos.Y)
 	}
-	if _, native := drv.(*wailsWindowDriver); !native || !win32.PlaceMain(rect) {
-		drv.SetSize(rect.LogicalWidth, rect.LogicalHeight)
-		drv.SetPosition(rect.RelX, rect.RelY)
-	}
-	// Wails SetPos 内部使用 HWND_TOP，定位后需重新确认置顶标志
-	drv.SetAlwaysOnTop(cfg.AlwaysOnTop)
+	a.withLayout(generation, func() {
+		if h != nil && ctx != nil && a.layoutCurrent(generation) {
+			h.SetWideMode(ctx, wide)
+		}
+		if !a.layoutCurrent(generation) {
+			return
+		}
+		if _, native := drv.(*wailsWindowDriver); !native || !win32.PlaceMain(rect) {
+			if !a.layoutCurrent(generation) {
+				return
+			}
+			drv.SetSize(rect.LogicalWidth, rect.LogicalHeight)
+			if !a.layoutCurrent(generation) {
+				return
+			}
+			drv.SetPosition(rect.RelX, rect.RelY)
+		}
+		a.applyTop(generation)
+	})
 }
 
-// runUnhidePersistLoop 消费 Hub 续聊自动重现产生的非阻塞通知，异步从 config.json 清理隐藏记录并原子落盘
-func (a *App) runUnhidePersistLoop(ctx context.Context, ch <-chan string) {
+// 仅保存本机内置来源接入标记，不保存扫描结果或路径历史。
+func (a *App) persistBuiltinHistory() {
+	a.builtinObserved.Store(true)
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	a.mu.Lock()
+	next, path := a.cfg.Clone(), a.cfgPath
+	a.mu.Unlock()
+	if next.BuiltinHistorySeen {
+		return
+	}
+	next.BuiltinHistorySeen = true
+	if path != "" {
+		if err := a.saveConfig(path, &next); err != nil {
+			log.Printf("保存内置来源接入标记失败: %v", err)
+			a.builtinWriteFailed.Store(true)
+			a.refreshHistoryTip()
+			return
+		}
+	}
+	a.mu.Lock()
+	a.cfg.BuiltinHistorySeen = true
+	a.mu.Unlock()
+}
+
+// 异步消费接入与会话重现通知，避免在 Hub 线程等待磁盘。
+func (a *App) runUnhidePersistLoop(ctx context.Context, ch <-chan string, builtin <-chan struct{}) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-builtin:
+			a.persistBuiltinHistory()
 		case sid := <-ch:
 			sid = strings.TrimSpace(sid)
 			if sid == "" {
@@ -1406,24 +1790,28 @@ func (a *App) observeDrag(ctx context.Context) {
 }
 
 func (a *App) persistDrag(work win32.WorkArea, dpi uint32, r win32.WorkArea) {
-	a.configMu.Lock()
-	defer a.configMu.Unlock()
+	a.mu.Lock()
+	generation := a.layoutGeneration
+	a.mu.Unlock()
 	if current, ok := win32.MainBounds(); ok && current != r {
 		return
 	}
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	a.mu.Lock()
+	if a.closing || generation != a.layoutGeneration {
+		a.mu.Unlock()
+		return
+	}
+	next, path := a.cfg.Clone(), a.cfgPath
+	a.mu.Unlock()
 	x, y := work.Relative(r)
 	d := win32.DockRect{PhysicalWidth: min(work.Width(), r.Width()), PhysicalHeight: min(work.Height(), r.Height())}
 	d.Restore(work, x, y)
-	if d.ScreenX != r.Left || d.ScreenY != r.Top || d.PhysicalWidth != r.Width() || d.PhysicalHeight != r.Height() {
-		win32.PlaceMain(d)
-	}
-	a.mu.Lock()
-	next, path := a.cfg.Clone(), a.cfgPath
-	a.mu.Unlock()
 	next.Placement = &config.Placement{MonitorX: work.Left + work.Width()/2, MonitorY: work.Top + work.Height()/2, X: x, Y: y}
 	next.VerticalOffset = win32.VerticalOffsetForPosition(work, dpi, next.Collapsed, d.ScreenY)
 	if path != "" {
-		if err := config.Save(path, next); err != nil {
+		if err := a.saveConfig(path, &next); err != nil {
 			log.Printf("保存拖动位置失败: %v", err)
 			return
 		}
@@ -1431,6 +1819,15 @@ func (a *App) persistDrag(work win32.WorkArea, dpi uint32, r win32.WorkArea) {
 	a.mu.Lock()
 	a.cfg = next
 	a.mu.Unlock()
+	if d.ScreenX != r.Left || d.ScreenY != r.Top || d.PhysicalWidth != r.Width() || d.PhysicalHeight != r.Height() {
+		a.afterCommit(func() {
+			a.withLayout(generation, func() {
+				if current, ok := win32.MainBounds(); ok && current == r && a.layoutCurrent(generation) && !win32.PlaceMain(d) {
+					log.Print("无法将拖动窗口移回工作区")
+				}
+			})
+		})
+	}
 }
 
 // refreshDiscoveryCache 执行一次纯只读本机 Agent 扫描、缓存原始未脱敏结果并向 Hub 推送柔和角标摘要
@@ -1441,7 +1838,13 @@ func (a *App) refreshDiscoveryCache(ctx context.Context) []domain.DiscoveredAgen
 	h := a.hub
 	a.mu.Unlock()
 
-	items := discovery.ScanLocalAgents(agents, opts)
+	if ctx == nil {
+		return nil
+	}
+	items := discovery.ScanLocalAgents(ctx, agents, opts)
+	if ctx.Err() != nil {
+		return nil
+	}
 	nowMs := time.Now().UnixMilli()
 	pendingCount := 0
 	for _, it := range items {
@@ -1464,10 +1867,33 @@ func (a *App) refreshDiscoveryCache(ctx context.Context) []domain.DiscoveredAgen
 	return items
 }
 
-// syncAgentAdapters 热协调多 Agent 适配器的启动、重启与停用（不重启应用）
+// 先停收并等待旧发送方退出；Hub 在处理清理命令前会排空队列。
+func (a *App) stopChangedAgents(agents []domain.AgentSourceConfig) {
+	a.mu.Lock()
+	runCtx, h := a.runCtx, a.hub
+	var stopped []runningAgentHandle
+	for id, handle := range a.runningAgents {
+		if !slices.Contains(agents, handle.spec) {
+			handle.cancel()
+			stopped = append(stopped, handle)
+			delete(a.runningAgents, id)
+		}
+	}
+	a.mu.Unlock()
+	for _, handle := range stopped {
+		select {
+		case <-handle.done:
+		case <-runCtx.Done():
+			return
+		}
+		h.RetireAdapter(runCtx, handle.spec.ID, handle.instance)
+	}
+}
+
+// syncAgentAdapters 启动尚未运行的来源。
 func (a *App) syncAgentAdapters(agents []domain.AgentSourceConfig) {
 	a.mu.Lock()
-	if a.runCtx == nil || a.hub == nil {
+	if a.closing || a.runCtx == nil || a.hub == nil {
 		a.mu.Unlock()
 		return
 	}
@@ -1485,16 +1911,6 @@ func (a *App) syncAgentAdapters(agents []domain.AgentSourceConfig) {
 		}
 	}
 
-	var toStop []runningAgentHandle
-	for id, handle := range a.runningAgents {
-		nextSpec, ok := desired[id]
-		if !ok || handle.spec != nextSpec {
-			toStop = append(toStop, handle)
-			delete(a.runningAgents, id)
-		}
-	}
-
-	var toStart []runningAgentHandle
 	for id, spec := range desired {
 		if _, exists := a.runningAgents[id]; exists {
 			continue
@@ -1506,15 +1922,16 @@ func (a *App) syncAgentAdapters(agents []domain.AgentSourceConfig) {
 		}
 		adapterCtx, cancel := context.WithCancel(runCtx)
 		handle := runningAgentHandle{
+			instance:   adapter.InstanceID(),
+			done:       make(chan struct{}),
 			spec:       spec,
 			sourceName: sourceName,
 			cancel:     cancel,
 		}
 		a.runningAgents[id] = handle
-		toStart = append(toStart, handle)
-
 		a.wg.Add(1)
 		go func(ad domain.Adapter, adCtx context.Context, name string) {
+			defer close(handle.done)
 			defer a.wg.Done()
 			if err := ad.Start(adCtx, eventsOut); err != nil && adCtx.Err() == nil {
 				log.Printf("Agent 适配器 [%s] 运行异常: %v", name, err)
@@ -1522,28 +1939,22 @@ func (a *App) syncAgentAdapters(agents []domain.AgentSourceConfig) {
 		}(adapter, adapterCtx, handle.sourceName)
 	}
 	a.mu.Unlock()
-
-	for _, handle := range toStop {
-		if handle.cancel != nil {
-			handle.cancel()
-		}
-		h.ClearSourceSessions(runCtx, handle.sourceName)
-	}
-	_ = toStart
 }
 
 func (a *App) startMockAdapter() {
 	a.mu.Lock()
-	if a.mockRunning || a.runCtx == nil || a.hub == nil {
+	if a.closing || a.mockRunning || a.runCtx == nil || a.hub == nil {
 		a.mu.Unlock()
 		return
 	}
 	mockCtx, cancel := context.WithCancel(a.runCtx)
 	a.mockCancel = cancel
 	a.mockRunning = true
+	a.mockEpoch.Add(1)
 	interval := a.mockInterval
 	h := a.hub
 	runCtx := a.runCtx
+	a.wg.Add(1)
 	a.mu.Unlock()
 
 	h.SetMockActive(runCtx, true)
@@ -1552,7 +1963,6 @@ func (a *App) startMockAdapter() {
 		StepInterval: interval,
 		Loop:         true,
 	})
-	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		if err := adapter.Start(mockCtx, h.Events()); err != nil && mockCtx.Err() == nil {
@@ -1565,6 +1975,9 @@ func (a *App) stopMockAdapter() {
 	a.mu.Lock()
 	cancel := a.mockCancel
 	wasRunning := a.mockRunning
+	if wasRunning {
+		a.mockEpoch.Add(1)
+	}
 	a.mockCancel = nil
 	a.mockRunning = false
 	h := a.hub

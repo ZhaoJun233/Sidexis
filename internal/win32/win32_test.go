@@ -117,8 +117,19 @@ func TestProtocolURIRoundTrip(t *testing.T) {
 		t.Fatalf("从命令行参数提取会话失败: found=%v got=%q", found, got)
 	}
 
-	if _, ok := ParseProtocolSessionID("https://example.com/session/1"); ok {
-		t.Fatalf("非 sidexis 协议不应被解析")
+	for _, id := range []string{"group/child", "tag%20value", "a%2Fb", "项目 & <组>", "/", "a+b?#"} {
+		uri := BuildSessionProtocolURI(id)
+		if got, ok := ExtractProtocolSessionIDFromArgs([]string{"--mock", uri + "/"}); !ok || got != id {
+			t.Errorf("协议往返：%q → %q → %q", id, uri, got)
+		}
+	}
+	for _, raw := range []string{"sidexis://session/", "sidexis://session/%gg", "https://example.com/session/1"} {
+		if _, ok := ParseProtocolSessionID(raw); ok {
+			t.Errorf("错误接受协议：%s", raw)
+		}
+	}
+	if id, ok := ParseProtocolSessionID("sidexis://open?session=tag%2520value"); !ok || id != "tag%20value" {
+		t.Fatal(id, ok)
 	}
 }
 

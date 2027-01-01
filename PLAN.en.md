@@ -13,6 +13,8 @@ Open PowerShell 7 at the repository root on Windows 11. Follow the README to ins
 Generate the frontend assets first in a fresh checkout. Every command should exit successfully. If dependency installation fails, check the tool versions and lockfile before updating any dependencies.
 
 ```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true # PowerShell 7.4+
 Push-Location frontend
 try {
   pnpm install --frozen-lockfile
@@ -36,7 +38,8 @@ try {
 } finally {
   $env:CGO_ENABLED = '0'
 }
-wails build -platform windows/amd64 -trimpath -webview2 error
+./build/windows/build-app.ps1 -SkipFrontend -DisableKiloOAuth
+./build/windows/build-app.ps1 -SkipFrontend
 ```
 
 If Go finds no files to embed in `frontend/dist`, check that `pnpm build` generated `frontend/dist/index.html`. See [package.json](frontend/package.json) for frontend scripts and [wails.json](wails.json) for the install, build and development server commands Wails uses.
@@ -57,6 +60,10 @@ Use a test account with no real logs, running instances or external quota rules.
 
 6. Import two simulated accounts from the same provider separately. Switch with the arrows and choose a pool from the grouped list. Check the remaining percentage, reset time and separate balances and budgets. Verify that the slim bar shows context usage and that the pill switches from remaining quota to context usage when the pool expires.
 
+7. Remove real sources and disable outbound access before recording. Verify simulated usage does not count toward real budgets. Check independent value, freshness and attempt states, reset countdown and passed-reset hint, dimmed history cleared on restart, polling off after upgrade, preserved custom intervals and independent local budget resets. Guided refresh waits for Start and requires confirmation per stale manual pool.
+8. Check [metrics](DESIGN.en.md) for seven deterministic error groups, the latest 500 requests and local calendar days, terminal denominator, rounded-down mean, nearest-rank P95 and partial costs. Compare filtered and full-range offline JSON/CSV summaries. No loopback `/metrics` service. Privacy mode must disable summary export, raw log copying and legacy CSV detail export. Numbers still reveal activity; earlier exports and clipboard history cannot be recalled.
+9. Use 10,000 fixed synthetic samples. Record compute, cache-hit and cold-scan times, peak memory and executable sizes with features on and off under identical build settings. Document the environment and samples.
+
 ## Review before making and committing changes
 
 | Area | Checks |
@@ -70,11 +77,11 @@ Review candidate files with `git status --short`, `git diff --cached --stat` and
 
 ## Release the Windows x64 portable ZIP and installer
 
-[Windows CI](.github/workflows/windows.yml) runs the automated checks on pushes to `main` and on pull requests. It builds the portable package and tests extraction. The workflow has read-only access to repository contents and does not create releases.
+[Windows CI](.github/workflows/windows.yml) runs the automated checks on pushes to `main` and on pull requests. It checks both Kilo builds, versions, the portable package and installer payload. The workflow has read-only access to repository contents and does not create releases.
 
 1. Check the versions in `wails.json` and `frontend/package.json`. Review remote tags and releases. Verify that the target commit on `main` passed CI.
 2. Build from a fresh checkout of that commit. Check `git rev-parse HEAD` and `git status --short` before and after the build. Verify the architecture and `CGO_ENABLED=0` with `go version -m`. Check signing status and look for local paths. Include only `sidexis.exe` in the ZIP.
-3. Generate `SHA256SUMS.txt`. Extract the ZIP and compare the executable with the original. Launch it without arguments in an isolated environment. Verify the window and tray exit. Use simulated replay only for separate acceptance tests.
-4. Update the verified SHA256 hashes for the ZIP and executable in the [build script](build/windows/build-setup.ps1). Run `pwsh -File build/windows/build-setup.ps1 -ReleaseZip .\dist\Sidexis-0.1.0-windows-amd64.zip`. Use `-NsisZip` for a cached NSIS 3.13 archive. The script verifies its SHA256 before extraction.
-5. In an offline sandbox, install to a folder containing Chinese characters and spaces. Check that desktop and Start menu shortcuts and launch at sign-in are unchecked on first install. Verify that Setup remembers the folder on reinstall and preserves settings on uninstall. Compare the installed executable's SHA256 with the copy in the ZIP.
-6. Verify that the tag points to the commit that passed CI. Publish the ZIP, `SHA256SUMS.txt`, Setup and its `.sha256` file with Chinese release notes. Download all four via `gh release download` and the public links. Check names, sizes, hashes and checksum contents.
+3. Use `info.productVersion` in `wails.json` as the source. For both builds redirect `--version` stdout, check exit code 0, `Sidexis 0.2.0`, no window or tray and matching PE versions. Verify Kilo metadata only in the enabled build. Launch without arguments in isolation and verify window and tray exit.
+4. Generate trusted `SHA256SUMS.txt` from this build: one SHA256, two spaces and the exact filename per line, once each for `Sidexis-0.2.0-windows-amd64.zip` and `sidexis.exe`. With PowerShell 7.4+ and 7-Zip run `./build/windows/build-setup.ps1 -ReleaseZip ./dist/Sidexis-0.2.0-windows-amd64.zip -Sha256Sums ./dist/SHA256SUMS.txt`. Use `-NsisZip` for a cached NSIS 3.13 ZIP or `-SevenZip` for a specific `7z.exe`. The script verifies both hashes, the icon and NSIS, then extracts and compares the Setup payload.
+5. In an offline sandbox test alternate drives, Chinese characters and spaces, all three options initially off and independent changes. Verify Setup blocks 0.1.0 → 0.2.0 overwrites, then uninstall first, retaining settings, and install the new version. Test same-version repair and rejection of replaced or busy files, folder changes and downgrades. Inject failures during repair and compare both old files, registry values and shortcuts. Match the installed executable hash to the ZIP copy. Uninstall must remove owned shortcuts, startup and protocol entries but preserve settings and unrelated files.
+6. Verify that the tag points to the commit that passed CI. Publish the ZIP, `SHA256SUMS.txt`, Setup and its `.sha256` file with [bilingual release notes](docs/releases/v0.2.0.en.md). Download all four via `gh release download` and the public links. Check names, sizes, hashes and checksum contents.

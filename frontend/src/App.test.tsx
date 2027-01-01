@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { EMPTY_SNAPSHOT, type AppSnapshot } from './types/sidexis';
@@ -339,6 +339,60 @@ describe('Sidexis 前端核心交互', () => {
     expect(bridge.OpenPathInExplorer).toHaveBeenCalledWith(snapshot.activeSession!.id, 'log');
   });
 
+  it('隐私推送清空展开态，拒绝旧首屏和旧代次推送，禁止复制明细', async () => {
+    const initial = buildRichSnapshot();
+    let resolve!: (snapshot: AppSnapshot) => void;
+    let push!: (snapshot: AppSnapshot) => void;
+    window.go!.main!.App!.GetSnapshot = () => new Promise(done => { resolve = done; });
+    window.runtime = { EventsOn: (_, callback) => { push = callback; return () => {}; } };
+    try {
+      render(<App initialSnapshot={initial} />);
+      fireEvent.click(screen.getByText('429 Too Many Requests'));
+      expect(screen.getByRole('button', {name:'复制'})).toBeVisible();
+      const privateSnap = { ...initial, viewGeneration: 1, config: { ...initial.config, privacyMode: true } };
+      act(() => push(privateSnap));
+      await act(async () => resolve(initial));
+      act(() => push(initial));
+      expect(screen.queryByRole('button', {name:'复制'})).toBeNull();
+      fireEvent.click(screen.getByText('429 Too Many Requests'));
+      expect(screen.queryByRole('button', {name:'复制'})).toBeNull();
+      act(() => push({...privateSnap, wideMode: true}));
+      expect(screen.getByRole('button', {name:'复制 CSV'})).toBeDisabled();
+    } finally { delete window.runtime; }
+  });
+
+  it('宽查询传递快照代次，设置页使用全范围，隐私时禁止导出', async () => {
+    const exportSummary = vi.fn().mockRejectedValue(new Error('测试中不下载'));
+    window.go!.main!.App!.ExportMetricsSummary = exportSummary;
+    const snap = buildRichSnapshot({ wideMode: true, viewGeneration: 27 });
+    const view = render(<App initialSnapshot={snap} />);
+    const clickExport = async () => { await act(async () => fireEvent.click(screen.getByRole('button', {name:'导出指标摘要'}))); };
+    await clickExport();
+    expect(exportSummary).toHaveBeenCalledWith(expect.objectContaining({mode:'filtered',range:'current',snapshotGeneration:27,format:'json'}));
+    await act(async () => { fireEvent.click(screen.getByRole('button',{name:'打开设置'})); });
+    fireEvent.click(screen.getByRole('tab',{name:'同步与高级'}));
+    expect(screen.getByText('全范围摘要（不含界面筛选）')).toBeVisible();
+    await clickExport();
+    expect(exportSummary).toHaveBeenLastCalledWith({mode:'full',range:'current',format:'json'});
+    await act(async () => { view.rerender(<App initialSnapshot={{...snap,viewGeneration:28,config:{...snap.config,privacyMode:true}}}/>); });
+    expect(screen.getByRole('button',{name:'导出指标摘要'})).toBeDisabled();
+    expect(exportSummary).toHaveBeenCalledTimes(2);
+  });
+
+  it('隐私刷新仍请求本地预算并显示后端反馈', async () => {
+    const message = '隐私模式下仅请求刷新本地预算，已跳过外部余额查询';
+    window.go!.main!.App!.RefreshQuotas = vi.fn().mockResolvedValue(message);
+    const snapshot = buildRichSnapshot({config:{...EMPTY_SNAPSHOT.config, privacyMode:true}, quotas:[{
+      id:'budget', providerKind:'local_budget', name:'预算', scope:'global', unit:'usd', remaining:8, used:2, limit:10, ratio:.2,
+      warnThreshold:.8, redThreshold:.95, status:'ok', updatedAtMs:Date.now(),
+    }]});
+    render(<App initialSnapshot={snapshot}/>);
+    fireEvent.click(screen.getByLabelText('展开全部额度'));
+    fireEvent.click(screen.getByLabelText('刷新额度'));
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(window.go!.main!.App!.RefreshQuotas).toHaveBeenCalledOnce();
+  });
+
   it('日志详情排版不改变复制原文，剪贴板拒绝时不显示成功', async () => {
     const writeText = vi.fn().mockRejectedValueOnce(new Error('拒绝')).mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
@@ -355,10 +409,15 @@ describe('Sidexis 前端核心交互', () => {
     }
   });
 
-  it('支持在 320px 面板内切换设置视图并修改纯色/轻磨砂背景', async () => {
+  it('支持在 320px 面板内切换设置分段导航并修改主题与背景', async () => {
     render(<App initialSnapshot={buildRichSnapshot()} />);
     fireEvent.click(screen.getByRole('button', { name: '打开设置' }));
     expect(screen.getByText('偏好设置')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-panel-subscriptions')).toBeInTheDocument();
+
+    // 切到「外观」分组切换主题与背景模式
+    fireEvent.click(screen.getByRole('tab', { name: '外观' }));
+    expect(screen.getByTestId('settings-panel-appearance')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '浅色' }));
     expect(window.go?.main?.App?.UpdateConfig).toHaveBeenCalledWith({ theme: 'light' });
@@ -367,6 +426,86 @@ describe('Sidexis 前端核心交互', () => {
     fireEvent.click(screen.getByRole('button', { name: '不透明' }));
     expect(window.go?.main?.App?.UpdateConfig).toHaveBeenCalledWith({ backdropMode: 'solid' });
     expect(await screen.findByText('背景模式已切换')).toBeInTheDocument();
+  });
+
+  it('展开壳体与折叠胶囊均正确透传主题与玻璃背景属性', () => {
+    const lightGlass = buildRichSnapshot({
+      config: { ...EMPTY_SNAPSHOT.config, theme: 'light', backdropMode: 'glass', collapsed: false },
+    });
+    const { rerender } = render(<App initialSnapshot={lightGlass} />);
+    const shell = screen.getByTestId('sidexis-shell');
+    expect(shell).toHaveAttribute('data-theme', 'light');
+    expect(shell).toHaveAttribute('data-backdrop', 'glass');
+
+    rerender(
+      <App
+        initialSnapshot={{
+          ...lightGlass,
+          config: { ...lightGlass.config, collapsed: true },
+        }}
+      />,
+    );
+    const pill = screen.getByTestId('collapsed-pill');
+    expect(pill).toHaveAttribute('data-theme', 'light');
+    expect(pill).toHaveAttribute('data-backdrop', 'glass');
+  });
+
+  it('主界面空态与过期刷新支持一步直达对应设置分组与录入面板', async () => {
+    // 1. 额度空态点击「导入订阅账号」直接打开设置并展开快速录入面板
+    const emptyWithDiscovery: AppSnapshot = {
+      ...EMPTY_SNAPSHOT,
+      discoverySummary: { pendingImportCount: 2, scannedAtMs: 1_700_000_000_000 },
+    };
+    const { unmount } = render(<App initialSnapshot={emptyWithDiscovery} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /导入订阅账号/ }));
+    });
+    expect(screen.getByTestId('settings-panel-subscriptions')).toBeInTheDocument();
+    expect(screen.getByTestId('subscription-import-panel')).toBeInTheDocument();
+
+    // 返回空态后点击「发现本机工具（2）」一步直达「工具」分组
+    fireEvent.click(screen.getByRole('button', { name: /返回观测面板/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /发现本机工具（2）/ }));
+    });
+    expect(screen.getByTestId('settings-panel-tools')).toBeInTheDocument();
+    unmount();
+
+    // 2. 过期手动订阅点击「去刷新」一步直达该账号的行内快捷刷新面板
+    const expiredSnap: AppSnapshot = {
+      ...EMPTY_SNAPSHOT,
+      config: {
+        ...EMPTY_SNAPSHOT.config,
+        subscriptions: [{ id: 'sub-exp', provider: 'Claude', account: '工作' }],
+      },
+      quotas: [
+        {
+          id: 'subscription:sub-exp:0',
+          accountId: 'sub-exp',
+          provider: 'Claude',
+          account: '工作',
+          name: '主额度池',
+          providerKind: 'subscription',
+          scope: 'global',
+          unit: 'percent',
+          used: 50,
+          limit: 100,
+          remaining: 50,
+          ratio: 0.5,
+          warnThreshold: 0.8,
+          redThreshold: 0.95,
+          status: 'ok',
+          updatedAtMs: Date.now() - 3_600_000,
+          expiresAtMs: Date.now() - 1000,
+        },
+      ],
+    };
+    render(<App initialSnapshot={expiredSnap} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '去刷新' }));
+    });
+    expect(screen.getByTestId('settings-panel-subscriptions')).toBeInTheDocument();
+    expect(screen.getByTestId('quick-refresh-sub-exp')).toBeInTheDocument();
   });
 
   it('紧凑态展示额度条、底部请求明细切换与速度概览，宽查询态支持主/子任务筛选', () => {

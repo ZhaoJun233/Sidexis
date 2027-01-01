@@ -52,6 +52,7 @@ func (a *Adapter) Start(ctx context.Context, out chan<- domain.SessionEvent) err
 			}
 			now := time.Now()
 			for _, ev := range batch {
+				ev.AdapterKind, ev.SourceID, ev.IsMock = "mock", "mock", true
 				ev.Timestamp = now
 				if ev.Meta != nil && ev.Meta.StartedAt.IsZero() {
 					ev.Meta.StartedAt = now
@@ -66,11 +67,7 @@ func (a *Adapter) Start(ctx context.Context, out chan<- domain.SessionEvent) err
 					}
 				}
 				if ev.QuotaUpdate != nil {
-					ev.QuotaUpdate.UpdatedAtMs = now.UnixMilli()
-					if ev.QuotaUpdate.ResetAtMs > 0 && ev.QuotaUpdate.ResetAtMs < 1_000_000_000_000 {
-						// 将相对分钟/秒偏移转换为未来重置时间戳
-						ev.QuotaUpdate.ResetAtMs = now.Add(time.Duration(ev.QuotaUpdate.ResetAtMs) * time.Second).UnixMilli()
-					}
+					stampQuota(ev.QuotaUpdate, now)
 				}
 				select {
 				case out <- ev:
@@ -95,12 +92,38 @@ func (a *Adapter) Start(ctx context.Context, out chan<- domain.SessionEvent) err
 	}
 }
 
+// 剧本中的重置偏移以秒计；历史余量的有效期从上次成功采集起算。
+func stampQuota(q *domain.QuotaUpdatePayload, now time.Time) {
+	observed := now
+	switch q.ID {
+	case "mock:primary:week":
+		observed = now.Add(-12 * time.Minute)
+	case "mock:second:5h":
+		observed = now.Add(-18 * time.Minute)
+	case "mock:relay:balance":
+		observed = now.Add(-4 * time.Minute)
+	}
+	q.UpdatedAtMs = observed.UnixMilli()
+	q.ExpiresAtMs = observed.Add(15 * time.Minute).UnixMilli()
+	if q.ResetAtMs > 0 {
+		q.ResetAtMs = now.Add(time.Duration(q.ResetAtMs) * time.Second).UnixMilli()
+	}
+	q.ValueState = domain.QuotaValueRatio
+	q.LastAttemptAtMs = q.UpdatedAtMs
+	q.AttemptState = domain.QuotaAttemptOK
+	if q.ID == "mock:relay:balance" {
+		q.LastAttemptAtMs = now.UnixMilli()
+		q.AttemptState = domain.QuotaAttemptFailed
+		q.ErrorCode, q.ErrorMessage, q.ConsecutiveErrors = "timeout", "余额查询超时", 2
+	}
+}
+
 func buildScenarioSteps(round int) [][]domain.SessionEvent {
 	primaryID := "mock-session-sidexis"
 	bgID := "mock-session-research"
 	prefix := fmt.Sprintf("r%d-", round)
 
-	return [][]domain.SessionEvent{
+	steps := [][]domain.SessionEvent{
 		// 第 1 阶段：主会话启动（绿色安全水位 32%）+ 用户指令 + 工具读取
 		{
 			{
@@ -207,6 +230,13 @@ func buildScenarioSteps(round int) [][]domain.SessionEvent {
 					ID: "mock:team:week", ProviderKind: "subscription", Scope: "mock",
 					Provider: "Claude", Account: "团队", AccountID: "demo03", Name: "每周",
 					Unit: "percent", Used: 62, Limit: 100, Remaining: 38, Ratio: .62, ResetAtMs: 172800,
+				},
+			},
+			{
+				ID: prefix + "quota-relay", Source: "mock", SessionID: primaryID, Type: domain.EventQuotaUpdate,
+				QuotaUpdate: &domain.QuotaUpdatePayload{
+					ID: "mock:relay:balance", ProviderKind: "new_api", Scope: "mock", Name: "中转余额",
+					Unit: "usd", Used: 12, Limit: 50, Remaining: 38, Ratio: .24,
 				},
 			},
 			{
@@ -445,7 +475,7 @@ func buildScenarioSteps(round int) [][]domain.SessionEvent {
 				RequestMetric: &domain.RequestMetricPayload{
 					RequestID:           prefix + "req-3",
 					Model:               "claude-sonnet-4-5",
-					TotalDurationMs:     28_900,
+					TotalDurationMs:     24_500,
 					TTFTMs:              1_620,
 					TTFTApproximate:     false,
 					ThinkingMs:          6_400,
@@ -553,6 +583,30 @@ func buildScenarioSteps(round int) [][]domain.SessionEvent {
 			},
 		},
 	}
+
+	// 前四阶段逐步补齐请求窗口。失败同时写入日志和请求，交由正式分类器归类。
+	samples := []struct {
+		ms              int64
+		status, message string
+	}{
+		{3100, "ok", ""}, {5700, "ok", ""}, {820, "rate_limited", "HTTP 429 Too Many Requests，退避后重试"}, {6800, "ok", ""},
+		{9400, "ok", ""}, {36800, "error", "日志索引查询 timeout，缩小扫描范围"}, {7200, "ok", ""}, {4900, "ok", ""},
+		{2100, "error", "go test: exit status 1，增量解析断言失败"}, {8600, "ok", ""}, {1150, "error", "Bash: permission denied，改用只读检查"}, {4300, "ok", ""},
+		{12600, "ok", ""}, {16500, "ok", ""}, {9800, "ok", ""}, {19100, "ok", ""}, {1560, "error", "context_length_exceeded，准备压缩日志上下文"},
+	}
+	for i, sample := range samples {
+		stage := min(i/4, 3)
+		id := fmt.Sprintf("%scheck-%02d", prefix, i+1)
+		rm := &domain.RequestMetricPayload{RequestID: id, Model: "claude-sonnet-4-5", TotalDurationMs: sample.ms, Status: sample.status, ErrorSummary: sample.message}
+		if sample.message == "" {
+			rm.TTFTMs = 320 + sample.ms/20
+			rm.InputTokens, rm.CacheReadTokens, rm.OutputTokens = 1200+int64(i)*180, 6400+int64(i)*900, sample.ms/12
+		} else {
+			steps[stage] = append(steps[stage], domain.SessionEvent{ID: id + "-error", Source: "mock", SessionID: primaryID, Type: domain.EventError, Error: &domain.ErrorPayload{Message: sample.message}})
+		}
+		steps[stage] = append(steps[stage], domain.SessionEvent{ID: id, Source: "mock", SessionID: primaryID, Type: domain.EventRequestMetric, RequestMetric: rm})
+	}
+	return steps
 }
 
 func replayPause(interval time.Duration) time.Duration { return max(35*time.Second, interval*3) }

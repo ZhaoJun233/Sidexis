@@ -1,11 +1,74 @@
 package codex
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ZhaoJun233/sidexis/internal/domain"
 )
+
+func TestCodexErrorEventRequiresRequestIdentity(t *testing.T) {
+	tracker := NewRolloutTracker()
+	tracker.currentModel = "gpt-5-codex"
+	for _, id := range []string{"", "r"} {
+		events, _ := ParseRolloutLineWithTracker([]byte(`{"type":"event_msg","payload":{"type":"error","message":"generate failed","status_code":429,"response_id":"`+id+`"}}`), "mock", "s", "", time.Now(), tracker)
+		if len(events) != 1+len(id) || events[0].Error.HTTPCode != 429 || id != "" && (events[1].RequestMetric.Status != "rate_limited" || events[1].RequestMetric.Model != tracker.currentModel) {
+			t.Fatal(events)
+		}
+	}
+}
+
+func TestCodexHistoricalErrorUsage(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "sessions", "rollout-scan.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const usage = `{"type":"token_usage_record","payload":{"response_id":"r","input_tokens":1000000,"cached_input_tokens":500000,"status":"pending"}}`
+	const failure = `{"type":"event_msg","payload":{"type":"error","response_id":"r","status_code":429}}`
+	for _, tc := range []struct {
+		meta, errorModel, want string
+		cost                   float64
+	}{
+		{`,"model":"gpt-5-codex"`, "", "gpt-5-codex", 1.375},
+		{`,"model":"gpt-5-codex"`, `,"model":"gpt-4.1"`, "gpt-4.1", 1.875},
+		{"", "", "", 0},
+	} {
+		log := `{"type":"session_meta","payload":{"id":"shared"` + tc.meta + "}}\n" + usage + "\n" + strings.Replace(failure, "}}", tc.errorModel+"}}", 1) + "\n"
+		if err := os.WriteFile(path, []byte(log), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := ScanHistoricalRequests(t.Context(), root, "codex", time.Time{}, nil)
+		if err != nil || len(rows) != 1 {
+			t.Fatal(err, rows)
+		}
+		if r := rows[0]; r.Status != "rate_limited" || r.Model != tc.want || r.InputTokens != 500000 || r.CacheReadTokens != 500000 || r.HasCost != (tc.want != "") || r.CostUSD != tc.cost {
+			t.Fatal(tc, r)
+		}
+	}
+}
+
+func TestCodexFailureEvidence(t *testing.T) {
+	tracker := NewRolloutTracker()
+	for _, tc := range []struct {
+		fields, status string
+		code           int
+	}{
+		{`"status":"failed","error":"generate src:429"`, "error", 0}, {`"status":"pending"`, "unknown", 0}, {`"error":{"status_code":529,"message":"overload"}`, "rate_limited", 529}, {`"status":"error","error":"` + strings.Repeat("界", 600) + `"`, "error", 0}, {`"status":"ok","error":"stale timeout"`, "ok", 0},
+	} {
+		ev, _ := ParseRolloutLineWithTracker([]byte(`{"type":"token_usage_record","payload":{"response_id":"same","isMock":true,`+tc.fields+`}}`), "mock", "s", "", time.Now(), tracker)
+		if len(ev) != 1 {
+			t.Fatal(ev)
+		}
+		m := ev[0].RequestMetric
+		if ev[0].AdapterKind != "codex" || m.AdapterKind != "codex" || m.IsMock || m.Status != tc.status || m.HTTPCode != tc.code || len([]rune(m.ErrorSummary)) > 512 || m.Status == "ok" && m.ErrorSummary != "" {
+			t.Errorf("%s %+v", tc.fields, m)
+		}
+	}
+}
 
 func TestParseRolloutLineTokenCountAndMeta(t *testing.T) {
 	ts := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
