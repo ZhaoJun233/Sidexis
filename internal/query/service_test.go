@@ -172,7 +172,7 @@ func TestScanBoundsAndFatalErrors(t *testing.T) {
 		t.Fatal(err, r)
 	}
 	svc.requests = 2
-	svc.timeout = time.Nanosecond
+	svc.timeout = 0
 	if r, err := query(); err != nil || !r.Truncated {
 		t.Fatal(err, r)
 	}
