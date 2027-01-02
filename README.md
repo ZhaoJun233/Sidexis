@@ -84,7 +84,7 @@ Sidexis 只读本地会话日志，不控制 Agent 进程，不修改 Hook，也
 
 ## 从源码构建
 
-在 Windows 11 x64 上用 PowerShell 7 打开仓库根目录。已验证的工具组合为 Go 1.27.4、Wails CLI 2.17.2、Node.js 24 和 pnpm 12。首次安装 Wails CLI 后，请确保 Go 的可执行文件目录已加入 `PATH`。
+在 Windows 11 x64 上用 PowerShell 7 打开仓库根目录。Go 最低版本为 1.27.5。使用 Node.js 24 时，jsdom 31.3.0 要求至少 24.15.0。已验证的工具组合为 Go 1.27.5、Wails CLI 2.17.2、Node.js 24.22.1 和 pnpm 12.6.0。首次安装 Wails CLI 后，请确保 Go 的可执行文件目录已加入 `PATH`。
 
 ```powershell
 $env:CGO_ENABLED = '0'

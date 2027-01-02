@@ -84,7 +84,7 @@ Sidexis reads local session logs without controlling agents, modifying hooks or 
 
 ## Build from source
 
-Open PowerShell 7 at the repository root on Windows 11 x64. The tested toolchain uses Go 1.27.4, Wails CLI 2.17.2, Node.js 24 and pnpm 12. Make sure the directory where Go installs executables is on `PATH`.
+Open PowerShell 7 at the repository root on Windows 11 x64. Go 1.27.5 or later is required. Within the Node.js 24 series, jsdom 31.3.0 requires at least 24.15.0. The tested toolchain uses Go 1.27.5, Wails CLI 2.17.2, Node.js 24.22.1 and pnpm 12.6.0. Make sure the directory where Go installs executables is on `PATH`.
 
 ```powershell
 $env:CGO_ENABLED = '0'
