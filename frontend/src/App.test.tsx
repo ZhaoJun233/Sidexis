@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { EMPTY_SNAPSHOT, type AppSnapshot } from './types/sidexis';
 
+// jsdom 31 仅接受编号为 1 的鼠标指针捕获，合成事件默认编号为 0。
+const mousePointer = { pointerType: 'mouse', pointerId: 1 };
+
 function buildRichSnapshot(overrides?: Partial<AppSnapshot>): AppSnapshot {
   const longText = 'A'.repeat(4205);
   return {
@@ -247,9 +250,9 @@ describe('Sidexis 前端核心交互', () => {
     window.WailsInvoke = invoke;
     const { container } = render(<App initialSnapshot={buildRichSnapshot()} />);
     for (const target of [screen.getByText('Sidexis'), container.querySelector('main')!, screen.getByLabelText('锁定会话')]) {
-      fireEvent.pointerDown(target, { button: 0, buttons: 1, screenX: 10, screenY: 10 });
-      fireEvent.pointerMove(target, { buttons: 1, screenX: 30, screenY: 20 });
-      fireEvent.pointerUp(target);
+      fireEvent.pointerDown(target, { ...mousePointer, button: 0, buttons: 1, screenX: 10, screenY: 10 });
+      fireEvent.pointerMove(target, { ...mousePointer, buttons: 1, screenX: 30, screenY: 20 });
+      fireEvent.pointerUp(target, mousePointer);
       fireEvent.wheel(target, { deltaY: 40 });
     }
     expect(invoke.mock.calls).toEqual([['drag'], ['drag']]);
@@ -305,15 +308,15 @@ describe('Sidexis 前端核心交互', () => {
     const target = screen.getByTestId('pill-percent');
     const dragPill = vi.fn();
     window.go!.main!.App!.DragPill = dragPill;
-    fireEvent.pointerDown(target, { button: 0, buttons: 1, screenX: 10, screenY: 10 });
-    fireEvent.pointerMove(target, { buttons: 1, screenX: 17, screenY: 18 });
-    fireEvent.pointerUp(target);
+    fireEvent.pointerDown(target, { ...mousePointer, button: 0, buttons: 1, screenX: 10, screenY: 10 });
+    fireEvent.pointerMove(target, { ...mousePointer, buttons: 1, screenX: 17, screenY: 18 });
+    fireEvent.pointerUp(target, mousePointer);
     fireEvent.click(target, { detail: 1 });
     expect(dragPill).toHaveBeenCalledOnce();
     expect(window.go?.main?.App?.ToggleCollapsed).not.toHaveBeenCalled();
-    fireEvent.pointerDown(target, { button: 0, buttons: 1, screenX: 10, screenY: 10 });
-    fireEvent.pointerMove(target, { buttons: 1, screenX: 11, screenY: 11 });
-    fireEvent.pointerUp(target);
+    fireEvent.pointerDown(target, { ...mousePointer, button: 0, buttons: 1, screenX: 10, screenY: 10 });
+    fireEvent.pointerMove(target, { ...mousePointer, buttons: 1, screenX: 11, screenY: 11 });
+    fireEvent.pointerUp(target, mousePointer);
     fireEvent.click(target, { detail: 1 });
     delete window.WailsInvoke;
     expect(window.go?.main?.App?.ToggleCollapsed).toHaveBeenCalledTimes(1);
